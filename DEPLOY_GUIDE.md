@@ -33,3 +33,31 @@ Sau khi GitHub build xong (khoảng 2-3 phút):
 - File `offlineStore.js` trên máy bạn ĐÃ SỬA (chứa 238 nghề).
 - Web GitHub đang chạy phiên bản CŨ (chứa 1177 nghề).
 - Bạn phải `git push` để GitHub lấy code mới của bạn và đưa lên Web.
+
+---
+
+# Deploy Backend trên Render + MongoDB Atlas
+
+## Lỗi thường gặp: `SSL routines:ssl3_read_bytes:tlsv1 alert internal error` (alert 80) lúc "DB init failed"
+
+Đây **không phải lỗi SSL/code**. Atlas đứng sau proxy TLS: khi IP nguồn không nằm trong
+**IP Access List** của cluster, proxy sẽ ngắt handshake với alert 80 — bề ngoài trông như lỗi SSL.
+
+Trên Render, egress IP là **động và thay đổi theo mỗi lần deploy/restart**, nên IP nhà bạn
+đã whitelist (để chạy local) sẽ không khớp với IP của service. Cách khắc phục:
+
+1. Vào [MongoDB Atlas](https://cloud.mongodb.com) → chọn cluster → **Security → Network Access**.
+2. **Add IP Address → Allow access from anywhere → `0.0.0.0/0`** (đặt Comment tùy ý, vd `render-deploy`).
+   Vẫn an toàn vì kết nối còn cần username/password trong `MONGODB_URI` (xác thực SCRAM).
+3. Đợi vài phút cho Atlas áp dụng, rồi vào Render → **Manual Deploy → Deploy latest commit**
+   (hoặc restart service).
+
+Dấu hiệu nhận biết: chạy local kết nối bình thường nhưng trên Render fail đúng lỗi trên;
+log backend (bản đã sửa) sẽ in rõ hướng dẫn này kèm host đích (đã che mật khẩu).
+
+## Ghi chú cấu hình Render
+
+- Build: `npm --prefix frontend install && npm --prefix backend install && npm --prefix frontend run build && node scripts/publishRoot.js`
+- Start: `npm --prefix backend run start`
+- Biến môi trường bắt buộc: `MONGODB_URI`, `JWT_SECRET`, `GROQ_API_KEY` (tùy chọn), `ADMIN_EMAIL`, `ADMIN_PASSWORD`.
+- Runtime Node: khai báo `engines.node >= 20` trong `package.json` gốc (tránh trôi phiên bản mặc định của Render).

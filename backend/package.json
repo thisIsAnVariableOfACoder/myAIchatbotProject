@@ -2,7 +2,7 @@
   "name": "career-advisor-backend",
   "version": "1.0.0",
   "engines": {
-    "node": "18.x"
+    "node": ">=20"
   },
   "scripts": {
     "dev": "set DISABLE_FRONTEND_SERVE=true&& nodemon index.js",

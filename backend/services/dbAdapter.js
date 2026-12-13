@@ -131,20 +131,63 @@ function sanitizeConnectionString(connectionString) {
 let cachedClient = null;
 let clientPromise = null;
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function isAtlasTlsAlertError(error) {
+  const text = `${error?.code || ''} ${error?.message || ''} ${error?.cause?.message || ''}`;
+  return /ERR_SSL_TLSV1_ALERT_INTERNAL_ERROR|alert number 80|tlsv1 alert internal error/i.test(text);
+}
+
+// Atlas terminates TLS at its proxy. When the caller's IP is not in the cluster's
+// IP Access List, the proxy aborts the handshake with TLS alert 80
+// ("tlsv1 alert internal error"), which looks like an SSL bug but is really a
+// network-access rejection. On PaaS hosts (Render, …) egress IPs are dynamic and
+// rotate between deploys, so a whitelist entry for a developer's home IP never
+// covers the deployed service. Surface that explicitly instead of a raw SSL error.
+function describeMongoConnectFailure(error, connectionString) {
+  if (isAtlasTlsAlertError(error)) {
+    return new Error(
+      'MongoDB Atlas rejected the TLS handshake (SSL alert 80: tlsv1 alert internal error). '
+      + 'This is the signature of an IP NOT in the Atlas IP Access List: the Atlas proxy aborts '
+      + `the handshake, so it masquerades as an SSL failure. Target: ${sanitizeConnectionString(connectionString)}. `
+      + 'FIX: Atlas dashboard -> Security -> Network Access -> Add IP Address -> 0.0.0.0/0 '
+      + '(required on Render/PaaS because egress IPs are dynamic), then restart/redeploy the service. '
+      + `Original error: ${error.message}`
+    );
+  }
+  return error;
+}
+
 async function getMongoClient() {
   if (cachedClient) return cachedClient;
   if (!clientPromise) {
     clientPromise = (async () => {
       const connectionString = resolveMongoConnectionString();
-      const client = new MongoClient(connectionString, {
-        serverSelectionTimeoutMS: 10000,
-        maxPoolSize: 50,
-        minPoolSize: 5
-      });
-      await client.connect();
-      await client.db(getDatabaseName(connectionString)).command({ ping: 1 });
-      cachedClient = client;
-      return client;
+      const maxAttempts = 3;
+      let lastError = null;
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+        const client = new MongoClient(connectionString, {
+          serverSelectionTimeoutMS: 15000,
+          connectTimeoutMS: 15000,
+          maxPoolSize: 50,
+          minPoolSize: 5
+        });
+        try {
+          await client.connect();
+          await client.db(getDatabaseName(connectionString)).command({ ping: 1 });
+          cachedClient = client;
+          return client;
+        } catch (error) {
+          lastError = error;
+          await client.close().catch(() => {});
+          if (attempt < maxAttempts) {
+            const delay = Math.min(8000, 1000 * 2 ** (attempt - 1)) + Math.floor(Math.random() * 500);
+            console.warn(`⚠️ MongoDB connect attempt ${attempt}/${maxAttempts} failed (${error.message}); retrying in ${delay}ms...`);
+            await sleep(delay);
+          }
+        }
+      }
+      throw describeMongoConnectFailure(lastError, connectionString);
     })().catch((error) => {
       clientPromise = null;
       cachedClient = null;
