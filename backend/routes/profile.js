@@ -1,9 +1,8 @@
-// FILE: backend/routes/profile.js
-
 const express = require('express');
 const router = express.Router();
 const { requireAuth } = require('../middleware/auth');
 const { mirrorUserAccount } = require('../services/userDataStore');
+const { COLLECTIONS, getDb, toObjectId, asArray } = require('../services/dbAdapter');
 
 function normalizeUserType(value) {
   const normalized = String(value || '').trim().toLowerCase();
@@ -58,119 +57,6 @@ function normalizeProfileByEducationLevel({
   };
 }
 
-router.get('/:id', requireAuth, (req, res) => {
-  const { id } = req.params;
-  if (req.user.user_type !== 'admin' && String(req.user.user_id) !== String(id)) {
-    return res.status(403).json({ success: false, error: 'Forbidden' });
-  }
-  
-  global.db.get('SELECT * FROM profiles WHERE user_id = ?', [id], (err, row) => {
-    if (err) {
-      return res.status(500).json({ success: false, error: err.message });
-    }
-    res.json({ success: true, data: row });
-  });
-});
-
-router.put('/:id', requireAuth, (req, res) => {
-  const { id } = req.params;
-  const targetId = req.user.user_type === 'admin' ? id : req.user.user_id;
-  const { skills, interests, education_level, current_grade, work_experience_years, preferred_work_style } = req.body;
-  const normalizedEducationLevel = normalizeUserType(education_level);
-
-  if (education_level && !normalizedEducationLevel) {
-    return res.status(400).json({ success: false, error: 'Invalid education_level' });
-  }
-
-  const parsedCurrentGrade = parseNullableNumber(current_grade);
-  const parsedWorkYears = parseNullableNumber(work_experience_years);
-  const normalizedWorkStyle = normalizeWorkStyle(preferred_work_style);
-
-  const normalizedByLevel = normalizeProfileByEducationLevel({
-    educationLevel: normalizedEducationLevel,
-    currentGrade: parsedCurrentGrade,
-    workExperienceYears: parsedWorkYears,
-    preferredWorkStyle: normalizedWorkStyle
-  });
-  
-  const query = `
-    INSERT INTO profiles (user_id, skills, interests, education_level, current_grade, work_experience_years, preferred_work_style, updated_at) 
-    VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
-    ON CONFLICT(user_id) DO UPDATE SET
-      skills = ?, interests = ?, education_level = ?, current_grade = ?, work_experience_years = ?, preferred_work_style = ?, updated_at = datetime('now')
-  `;
-  
-  const skillsJson = JSON.stringify(parseArray(skills));
-  const interestsJson = JSON.stringify(parseArray(interests));
-  
-  global.db.run(
-    query,
-    [
-      targetId,
-      skillsJson,
-      interestsJson,
-      normalizedEducationLevel,
-      normalizedByLevel.current_grade,
-      normalizedByLevel.work_experience_years,
-      normalizedByLevel.preferred_work_style,
-      skillsJson,
-      interestsJson,
-      normalizedEducationLevel,
-      normalizedByLevel.current_grade,
-      normalizedByLevel.work_experience_years,
-      normalizedByLevel.preferred_work_style
-    ],
-    function(err) {
-      if (err) {
-        return res.status(500).json({ success: false, error: err.message });
-      }
-
-      if (normalizedEducationLevel) {
-        global.db.run(
-          'UPDATE users SET user_type = ? WHERE id = ?',
-          [normalizedEducationLevel, targetId],
-          async (userErr) => {
-            if (userErr) {
-              return res.status(500).json({ success: false, error: userErr.message });
-            }
-
-            try {
-              const userRow = await new Promise((resolve) => {
-                global.db.get(
-                  'SELECT id, email, username, password_hash, user_type FROM users WHERE id = ? LIMIT 1',
-                  [targetId],
-                  (getErr, row) => {
-                    if (getErr) return resolve(null);
-                    resolve(row || null);
-                  }
-                );
-              });
-
-              if (userRow?.email) {
-                await mirrorUserAccount({
-                  appUserId: userRow.id,
-                  username: userRow.username || userRow.email,
-                  email: userRow.email,
-                  passwordHash: userRow.password_hash || '',
-                  userType: userRow.user_type || normalizedEducationLevel,
-                  source: 'profile_update'
-                });
-              }
-            } catch (mirrorError) {
-              console.warn('Profile mirror warning:', mirrorError.message);
-            }
-
-            res.json({ success: true, data: { updated: true, user_type: normalizedEducationLevel } });
-          }
-        );
-        return;
-      }
-
-      res.json({ success: true, data: { updated: true } });
-    }
-  );
-});
-
 function parseArray(value) {
   if (Array.isArray(value)) return value;
   if (typeof value === 'string') {
@@ -183,5 +69,112 @@ function parseArray(value) {
   }
   return [];
 }
+
+function serializeProfile(doc) {
+  if (!doc) return null;
+  return {
+    id: String(doc._id),
+    user_id: doc.user_id ? String(doc.user_id) : null,
+    skills: JSON.stringify(asArray(doc.skills)),
+    interests: JSON.stringify(asArray(doc.interests)),
+    education_level: doc.education_level || null,
+    current_grade: doc.current_grade ?? null,
+    work_experience_years: doc.work_experience_years ?? null,
+    preferred_work_style: doc.preferred_work_style || null,
+    created_at: doc.created_at ? new Date(doc.created_at).toISOString() : undefined,
+    updated_at: doc.updated_at ? new Date(doc.updated_at).toISOString() : undefined
+  };
+}
+
+router.get('/:id', requireAuth, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (req.user.user_type !== 'admin' && String(req.user.user_id) !== String(id)) {
+      return res.status(403).json({ success: false, error: 'Forbidden' });
+    }
+
+    const db = await getDb();
+    const row = await db.collection(COLLECTIONS.profiles).findOne({ user_id: String(id) });
+    res.json({ success: true, data: serializeProfile(row) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.put('/:id', requireAuth, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const targetId = req.user.user_type === 'admin' ? id : req.user.user_id;
+    const { skills, interests, education_level, current_grade, work_experience_years, preferred_work_style } = req.body;
+    const normalizedEducationLevel = normalizeUserType(education_level);
+
+    if (education_level && !normalizedEducationLevel) {
+      return res.status(400).json({ success: false, error: 'Invalid education_level' });
+    }
+
+    const parsedCurrentGrade = parseNullableNumber(current_grade);
+    const parsedWorkYears = parseNullableNumber(work_experience_years);
+    const normalizedWorkStyle = normalizeWorkStyle(preferred_work_style);
+
+    const normalizedByLevel = normalizeProfileByEducationLevel({
+      educationLevel: normalizedEducationLevel,
+      currentGrade: parsedCurrentGrade,
+      workExperienceYears: parsedWorkYears,
+      preferredWorkStyle: normalizedWorkStyle
+    });
+
+    const now = new Date();
+    const db = await getDb();
+    await db.collection(COLLECTIONS.profiles).updateOne(
+      { user_id: String(targetId) },
+      {
+        $set: {
+          user_id: String(targetId),
+          skills: parseArray(skills),
+          interests: parseArray(interests),
+          education_level: normalizedEducationLevel,
+          current_grade: normalizedByLevel.current_grade,
+          work_experience_years: normalizedByLevel.work_experience_years,
+          preferred_work_style: normalizedByLevel.preferred_work_style,
+          updated_at: now
+        },
+        $setOnInsert: { created_at: now }
+      },
+      { upsert: true }
+    );
+
+    if (normalizedEducationLevel) {
+      const userOid = toObjectId(targetId);
+      if (userOid) {
+        await db.collection(COLLECTIONS.users).updateOne(
+          { _id: userOid },
+          { $set: { user_type: normalizedEducationLevel } }
+        );
+
+        try {
+          const userRow = await db.collection(COLLECTIONS.users).findOne({ _id: userOid });
+          if (userRow?.email) {
+            await mirrorUserAccount({
+              appUserId: String(userRow._id),
+              username: userRow.username || userRow.email,
+              email: userRow.email,
+              passwordHash: userRow.password_hash || '',
+              userType: userRow.user_type || normalizedEducationLevel,
+              source: 'profile_update'
+            });
+          }
+        } catch (mirrorError) {
+          console.warn('Profile mirror warning:', mirrorError.message);
+        }
+      }
+
+      return res.json({ success: true, data: { updated: true, user_type: normalizedEducationLevel } });
+    }
+
+    res.json({ success: true, data: { updated: true } });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
 
 module.exports = router;

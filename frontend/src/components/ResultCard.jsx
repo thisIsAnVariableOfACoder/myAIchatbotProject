@@ -1,7 +1,13 @@
+import { useLanguage, useTranslatedText } from '../i18n';
+
 export default function ResultCard({ career, score, reasons }) {
+  const { t } = useLanguage();
+  const translatedCareer = useTranslatedText(career || '', 'en');
+  const reasonsText = (reasons || []).join(' - ');
+  const translatedReasons = useTranslatedText(reasonsText, 'vi');
   const percent = Math.min(100, Math.max(0, Number(score || 0)));
   return (
-    <div className="card p-4">
+    <div className="card p-4" data-i18n-skip>
       <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           <div className="h-10 w-10 rounded-lg bg-[var(--c-accent-soft)] flex items-center justify-center text-[var(--c-primary)]">
@@ -13,20 +19,20 @@ export default function ResultCard({ career, score, reasons }) {
             </svg>
           </div>
           <div>
-            <div className="font-semibold">{career}</div>
-            <div className="text-[11px] text-[#5B5B57]">Xác suất phù hợp</div>
+            <div className="font-semibold">{translatedCareer}</div>
+            <div className="text-[11px] text-[#5B5B57]">{t('result.matchProbability')}</div>
           </div>
         </div>
         <div className="flex items-center gap-2">
           <div
             className="h-14 w-14 rounded-full border border-[#EFEAE2] bg-[#EFEAE2]"
             style={{ background: `conic-gradient(var(--c-accent) ${percent}%, #EFEAE2 0)` }}
-            aria-label={`Biểu đồ tròn ${percent}%`}
+            aria-label={t('result.chartLabel', { percent: percent.toFixed(1) })}
           />
           <div className="text-sm font-semibold">{percent.toFixed(1)}%</div>
         </div>
       </div>
-      <div className="mt-2 text-xs text-[#5B5B57]">{(reasons || []).join(' - ')}</div>
+      <div className="mt-2 text-xs text-[#5B5B57]">{translatedReasons}</div>
     </div>
   );
 }

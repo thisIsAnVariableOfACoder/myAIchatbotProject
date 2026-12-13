@@ -1,40 +1,46 @@
+const { COLLECTIONS, getDb, parseJsonField } = require('./dbAdapter');
+
 function safeParse(json, fallback) {
-  try {
-    return JSON.parse(json);
-  } catch {
-    return fallback;
-  }
+  return parseJsonField(json, fallback);
 }
 
-function getActiveScenario(userType) {
-  return new Promise((resolve, reject) => {
-    if (!global.db) return resolve(null);
-    const query = `
-      SELECT * FROM scenarios
-      WHERE is_active = 1
-        AND (? IS NULL OR target_user_type = ? OR target_user_type IS NULL)
-      ORDER BY id DESC
-      LIMIT 1
-    `;
-    global.db.get(query, [userType || null, userType || null], (err, row) => {
-      if (err) reject(err);
-      else resolve(row || null);
-    });
-  });
+async function getActiveScenario(userType) {
+  try {
+    const db = global.db && typeof global.db.collection === 'function' ? global.db : await getDb();
+    const filter = {
+      is_active: { $ne: false },
+      $or: [
+        { target_user_type: userType || null },
+        { target_user_type: null },
+        { target_user_type: { $exists: false } }
+      ]
+    };
+    if (!userType) {
+      delete filter.$or;
+    }
+    const row = await db.collection(COLLECTIONS.scenarios)
+      .find(filter)
+      .sort({ _id: -1 })
+      .limit(1)
+      .next();
+    return row || null;
+  } catch {
+    return null;
+  }
 }
 
 async function getFirstNodeId(userType) {
   const scenario = await getActiveScenario(userType);
   if (!scenario) return null;
   const nodes = safeParse(scenario.nodes, []);
-  return nodes.length ? nodes[0].id : null;
+  return Array.isArray(nodes) && nodes.length ? nodes[0].id : null;
 }
 
 async function getNextNodeId(userType, currentNodeId) {
   const scenario = await getActiveScenario(userType);
   if (!scenario) return null;
   const edges = safeParse(scenario.edges, []);
-  const edge = edges.find(e => e.from === currentNodeId);
+  const edge = Array.isArray(edges) ? edges.find(e => e.from === currentNodeId) : null;
   return edge ? edge.to : null;
 }
 
@@ -42,7 +48,7 @@ async function getScenarioNode(userType, nodeId) {
   const scenario = await getActiveScenario(userType);
   if (!scenario) return null;
   const nodes = safeParse(scenario.nodes, []);
-  const node = nodes.find(n => n.id === nodeId);
+  const node = Array.isArray(nodes) ? nodes.find(n => n.id === nodeId) : null;
   if (!node) return null;
   return {
     question: node.question,
@@ -51,4 +57,4 @@ async function getScenarioNode(userType, nodeId) {
   };
 }
 
-module.exports = { getFirstNodeId, getNextNodeId, getScenarioNode };
+module.exports = { getFirstNodeId, getNextNodeId, getScenarioNode, getActiveScenario };

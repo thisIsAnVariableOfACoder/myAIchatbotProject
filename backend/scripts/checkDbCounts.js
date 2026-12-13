@@ -1,57 +1,34 @@
-const path = require('path');
-const sqlite3 = require('sqlite3').verbose();
+require('dotenv').config({ path: require('path').join(__dirname, '..', '.env') });
+const { getDb, closeDb, COLLECTIONS, getDatabaseName, sanitizeConnectionString, resolveMongoConnectionString } = require('../services/dbAdapter');
 
-const catalogDbPath = path.join(__dirname, '../database/career_catalog.db');
-const advisorDbPath = path.join(__dirname, '../database/career_advisor.db');
+async function main() {
+  console.log('📊 Checking MongoDB counts...\n');
+  console.log(`🌐 ${sanitizeConnectionString(resolveMongoConnectionString())} (db: ${getDatabaseName()})`);
 
-console.log('📊 Checking database counts...\n');
+  const db = await getDb();
+  const [jobs, careers, users] = await Promise.all([
+    db.collection(COLLECTIONS.jobs).countDocuments(),
+    db.collection(COLLECTIONS.careers).countDocuments(),
+    db.collection(COLLECTIONS.users).countDocuments()
+  ]);
+  console.log(`✅ ${COLLECTIONS.jobs}: ${jobs} records`);
+  console.log(`✅ ${COLLECTIONS.careers}: ${careers} records`);
+  console.log(`✅ ${COLLECTIONS.users}: ${users} records`);
 
-// Check career_catalog.db
-const catalogDb = new sqlite3.Database(catalogDbPath, (err) => {
-    if (err) {
-        console.error('❌ Cannot open career_catalog.db:', err.message);
-        return;
-    }
+  const duplicates = await db.collection(COLLECTIONS.careers).aggregate([
+    { $group: { _id: '$name', count: { $sum: 1 } } },
+    { $match: { count: { $gt: 1 } } }
+  ]).toArray();
+  if (duplicates.length > 0) {
+    console.log(`\n⚠️  Found ${duplicates.length} duplicate careers`);
+  } else {
+    console.log('\n✅ No duplicates found');
+  }
 
-    catalogDb.get('SELECT COUNT(*) as count FROM jobs', (err, row) => {
-        if (err) {
-            console.error('❌ Error querying catalog:', err.message);
-        } else {
-            console.log(`✅ career_catalog.db (jobs table): ${row.count} records`);
-        }
-        catalogDb.close();
-    });
-});
+  await closeDb().catch(() => {});
+}
 
-// Check career_advisor.db
-const advisorDb = new sqlite3.Database(advisorDbPath, (err) => {
-    if (err) {
-        console.error('❌ Cannot open career_advisor.db:', err.message);
-        return;
-    }
-
-    advisorDb.get('SELECT COUNT(*) as count FROM careers', (err, row) => {
-        if (err) {
-            console.error('❌ Error querying advisor:', err.message);
-        } else {
-            console.log(`✅ career_advisor.db (careers table): ${row.count} records`);
-        }
-
-        // Check duplicates
-        advisorDb.all(`
-      SELECT name, COUNT(*) as count 
-      FROM careers 
-      GROUP BY name 
-      HAVING count > 1
-    `, (err, rows) => {
-            if (err) {
-                console.error('❌ Error checking duplicates:', err.message);
-            } else if (rows.length > 0) {
-                console.log(`\n⚠️  Found ${rows.length} duplicate careers`);
-            } else {
-                console.log('\n✅ No duplicates found');
-            }
-            advisorDb.close();
-        });
-    });
+main().catch((err) => {
+  console.error('❌ Failed:', err.message);
+  process.exit(1);
 });

@@ -1,9 +1,13 @@
-require('dotenv').config();
+require('dotenv').config({ path: require('path').join(__dirname, '..', '.env') });
 
 const {
   createDatabaseAdapter,
   sanitizeConnectionString,
-  resolveSqliteCloudConnectionString
+  resolveMongoConnectionString,
+  getDatabaseName,
+  closeDb,
+  COLLECTIONS,
+  escapeRegExp
 } = require('../services/dbAdapter');
 const {
   syncCareersFromCareerLibrary,
@@ -19,35 +23,22 @@ function parseArgs(argv) {
   };
 }
 
-function getCount(db, table) {
-  return new Promise((resolve, reject) => {
-    db.get(`SELECT COUNT(*) as count FROM ${table}`, (err, row) => {
-      if (err) return reject(err);
-      resolve(row?.count || 0);
-    });
-  });
-}
+const SAMPLE_TITLES = [
+  'sanitation worker',
+  'cleaner',
+  'waste management specialist',
+  'real estate agent',
+  'sales representative',
+  'marketing specialist'
+];
 
-function getSampleJobs(db) {
-  const sql = `
-    SELECT title, category, source
-    FROM jobs
-    WHERE lower(title) IN (
-      'sanitation worker',
-      'cleaner',
-      'waste management specialist',
-      'real estate agent',
-      'sales representative',
-      'marketing specialist'
-    )
-    ORDER BY title ASC
-  `;
-  return new Promise((resolve, reject) => {
-    db.all(sql, (err, rows) => {
-      if (err) return reject(err);
-      resolve(rows || []);
-    });
-  });
+async function getSampleJobs(db) {
+  const rows = await db.collection(COLLECTIONS.jobs).find({
+    $or: SAMPLE_TITLES.map((title) => ({
+      title: { $regex: new RegExp(`^${escapeRegExp(title)}$`, 'i') }
+    }))
+  }).sort({ title: 1 }).toArray();
+  return rows.map((row) => ({ title: row.title, category: row.category, source: row.source }));
 }
 
 function logProgress(prefix) {
@@ -70,21 +61,19 @@ async function main() {
     throw new Error('Invalid options: both --careers-only and --jobs-only provided');
   }
 
-  const connection = resolveSqliteCloudConnectionString();
-  console.log('🌐 SQLiteCloud target:', sanitizeConnectionString(connection));
+  const connection = resolveMongoConnectionString();
+  console.log('🌐 MongoDB target:', sanitizeConnectionString(connection));
+  console.log('🌐 Database:', getDatabaseName(connection));
   console.log(`⚙️  options: force=${force} careers=${shouldSyncCareers} jobs=${shouldSyncJobs}`);
 
   const db = await createDatabaseAdapter();
   try {
-    const beforeCareers = await getCount(db, 'careers').catch(() => 0);
-    const beforeJobs = await getCount(db, 'jobs').catch(() => 0);
+    const beforeCareers = await db.collection(COLLECTIONS.careers).countDocuments().catch(() => 0);
+    const beforeJobs = await db.collection(COLLECTIONS.jobs).countDocuments().catch(() => 0);
     console.log(`📊 before: careers=${beforeCareers} jobs=${beforeJobs}`);
 
-    let careerResult = null;
-    let jobsResult = null;
-
     if (shouldSyncCareers) {
-      careerResult = await syncCareersFromCareerLibrary(db, {
+      const careerResult = await syncCareersFromCareerLibrary(db, {
         force,
         batchSize: Number(process.env.CAREER_SYNC_BATCH_SIZE || 500),
         onProgress: logProgress('📌 careers sync')
@@ -93,7 +82,7 @@ async function main() {
     }
 
     if (shouldSyncJobs) {
-      jobsResult = await syncJobsFromCareerLibrary(db, {
+      const jobsResult = await syncJobsFromCareerLibrary(db, {
         force,
         batchSize: Number(process.env.JOBS_SYNC_BATCH_SIZE || 500),
         onProgress: logProgress('📚 jobs sync')
@@ -101,16 +90,14 @@ async function main() {
       console.log('📚 jobs result:', jobsResult);
     }
 
-    const afterCareers = await getCount(db, 'careers').catch(() => 0);
-    const afterJobs = await getCount(db, 'jobs').catch(() => 0);
+    const afterCareers = await db.collection(COLLECTIONS.careers).countDocuments().catch(() => 0);
+    const afterJobs = await db.collection(COLLECTIONS.jobs).countDocuments().catch(() => 0);
     const sample = await getSampleJobs(db).catch(() => []);
 
     console.log(`✅ after: careers=${afterCareers} jobs=${afterJobs}`);
     console.log('🧪 sample jobs:', sample);
   } finally {
-    if (typeof db.close === 'function') {
-      await new Promise((resolve) => db.close(() => resolve()));
-    }
+    await closeDb().catch(() => {});
   }
 }
 
@@ -118,4 +105,3 @@ main().catch((err) => {
   console.error('❌ remote sync failed:', err.message || err);
   process.exit(1);
 });
-

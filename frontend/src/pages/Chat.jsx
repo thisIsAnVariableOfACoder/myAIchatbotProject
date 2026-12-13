@@ -6,6 +6,12 @@ import ResultCard from '../components/ResultCard';
 import { useAuth } from '../context/AuthContext';
 import { IS_OFFLINE } from '../config';
 import { api } from '../api';
+import { useLanguage, useTranslatedText } from '../i18n';
+
+function TranslatedCareerName({ name }) {
+  const translated = useTranslatedText(name || '', 'en');
+  return <>{translated}</>;
+}
 
 function normalizeRecommendations(list) {
   if (!Array.isArray(list)) return [];
@@ -60,6 +66,7 @@ function isProfileComplete(profile) {
 
 export default function Chat() {
   const { user, token } = useAuth();
+  const { t } = useLanguage();
   const userId = user?.user_id || null;
   const isLoggedIn = Boolean(token && userId);
   const [userType, setUserType] = useState('high_school');
@@ -85,12 +92,13 @@ export default function Chat() {
   const bestCareer = recommendations.length > 0
     ? recommendations[0]
     : null;
+  const translatedBestCareerName = useTranslatedText(bestCareer?.career_name || '', 'en');
 
   const headerSubtitle = useMemo(() => {
-    if (userType === 'university') return 'Sinh viên';
-    if (userType === 'professional') return 'Chuyển nghề';
-    return 'Học sinh';
-  }, [userType]);
+    if (userType === 'university') return t('chat.university');
+    if (userType === 'professional') return t('chat.professional');
+    return t('chat.student');
+  }, [userType, t]);
 
   const displayName = useMemo(() => {
     if (user?.username) return String(user.username).trim();
@@ -149,30 +157,46 @@ export default function Chat() {
         const json = await api.getHistory(userId, token);
         if (!cancelled && json?.data?.length) {
           setHistory(json.data);
-          const firstConv = json.data[0].conversation_id;
-          setConversationId(firstConv);
-          const msgJson = await api.getMessages(firstConv, token);
-          const rows = msgJson?.data || [];
-          setMessages(rows.map((m) => ({
-            id: m.id,
-            sender: m.sender,
-            text: m.message
-          })));
-          setCurrentNode(null);
-          setSuggestionType('question');
-          const recJson = await api.getRecommendations(firstConv, token);
-          const recs = normalizeRecommendations(recJson?.data || []);
-          setRecommendations(recs);
-          setCompleted(recs.length > 0);
+        // Cách ly theo session: chỉ nạp danh sách lịch sử để hiển thị.
+        // Tuyệt đối không tự khôi phục conversation/messages/recommendations của session cũ;
+        // người dùng chỉ mở lại session cũ khi chủ động bấm vào mục lịch sử.
+        setConversationId(null);
+        setMessages([]);
+        setRecommendations([]);
+        setCurrentNode(null);
+        setSuggestionType('question');
+        setSuggestedQuestions([]);
         }
       } catch {
-        setHistoryError('Không thể tải lịch sử');
-        setApiError('Không kết nối được máy chủ. Vui lòng cấu hình API backend.');
+        setHistoryError(t('chat.loadHistoryFailed'));
+        setApiError(t('chat.configApi'));
       }
     }
     loadHistory();
     return () => { cancelled = true; };
   }, [userId, token]);
+
+  useEffect(() => {
+    if (!conversationId || (!IS_OFFLINE && !token)) return undefined;
+    let cancelled = false;
+    async function pollRecommendations() {
+      if (document.hidden) return;
+      try {
+        const recJson = await api.getRecommendations(conversationId, token);
+        if (cancelled) return;
+        const next = normalizeRecommendations(recJson?.data || []);
+        setRecommendations((prev) => {
+          const prevKey = prev.map((r) => `${r.career_name}:${resolveRecommendationPercent(r)}`).join('|');
+          const nextKey = next.map((r) => `${r.career_name}:${resolveRecommendationPercent(r)}`).join('|');
+          return prevKey === nextKey ? prev : next;
+        });
+      } catch {
+        // keep last chart while polling in background
+      }
+    }
+    const timer = setInterval(pollRecommendations, 5000);
+    return () => { cancelled = true; clearInterval(timer); };
+  }, [conversationId, token, userId]);
 
   async function refreshHistory() {
     console.log('[FRONTEND DEBUG] refreshHistory called - userId:', userId, 'token:', !!token);
@@ -217,7 +241,7 @@ export default function Chat() {
     if (!text) return;
 
     if (!IS_OFFLINE && !isLoggedIn) {
-      setApiError('Bạn cần đăng nhập để bắt đầu chat và lưu lịch sử/hồ sơ.');
+      setApiError(t('chat.needLogin'));
       return;
     }
 
@@ -257,7 +281,7 @@ export default function Chat() {
       setSuggestedQuestions(nextSuggestedQuestions);
 
       const backendSuggestionType = String(data.suggestion_type || '').toLowerCase();
-      const resolvedSuggestionType = backendSuggestionType === 'answer' || backendSuggestionType === 'question'
+      const resolvedSuggestionType = backendSuggestionType === 'answer' || backendSuggestionType === 'question' || backendSuggestionType === 'mixed'
         ? backendSuggestionType
         : (data.next_node === 'ai_chat' ? 'answer' : 'question');
       setSuggestionType(resolvedSuggestionType);
@@ -282,10 +306,10 @@ export default function Chat() {
       if (data.recommendations) {
         const recs = normalizeRecommendations(data.recommendations);
         setRecommendations(recs);
-        // Keep chat usable when profile is already complete.
-        setChatLocked(recs.length > 0 && !profileComplete);
+        // Live Top 10: never lock the conversation after recommendations appear.
+        setChatLocked(false);
       }
-      setCompleted(Boolean(data.completed));
+      setCompleted(false);
 
       // Bỏ delay 2s để phản hồi nhanh hơn
       applyBotMessage();
@@ -297,7 +321,7 @@ export default function Chat() {
       if (msg) {
         setApiError(msg);
       } else {
-        setApiError('Không kết nối được máy chủ. Vui lòng cấu hình API backend.');
+        setApiError(t('chat.configApi'));
       }
     }
   }
@@ -305,14 +329,14 @@ export default function Chat() {
   async function saveProfile(payload) {
     console.log("Saving profile with payload:", payload);
     if (!IS_OFFLINE && !isLoggedIn) {
-      setApiError('Bạn cần đăng nhập để lưu hồ sơ.');
+      setApiError(t('chat.needLoginSave'));
       return;
     }
     const profileId = userId || 'guest';
     try {
       const json = await api.updateProfile(profileId, token, payload);
       if (!json?.success) {
-        throw new Error(json?.error || 'Không thể lưu hồ sơ.');
+        throw new Error(json?.error || t('chat.saveFailed'));
       }
       console.log("Profile updated successfully in API");
 
@@ -364,7 +388,7 @@ export default function Chat() {
       }
     } catch (err) {
       console.error("Error in saveProfile:", err);
-      setApiError(String(err?.message || 'Không thể lưu hồ sơ.'));
+      setApiError(String(err?.message || t('chat.saveFailed')));
     }
   }
 
@@ -384,8 +408,8 @@ export default function Chat() {
     const recJson = await api.getRecommendations(convId, token);
     const recs = normalizeRecommendations(recJson?.data || []);
     setRecommendations(recs);
-    setCompleted(recs.length > 0);
-    setChatLocked(recs.length > 0 && !profileComplete);
+    setCompleted(false);
+    setChatLocked(false);
     setCurrentNode(null);
   }
 
@@ -398,7 +422,7 @@ export default function Chat() {
 
   function startNewChat() {
     setMessages([
-      { id: `${Date.now()}-b`, sender: 'bot', text: `Hello ${displayName}!` }
+      { id: `${Date.now()}-b`, sender: 'bot', text: t('chat.hello', { name: displayName }) }
     ]);
     setRecommendations([]);
     setCurrentNode(null);
@@ -418,10 +442,10 @@ export default function Chat() {
   }, [profileInitial?.education_level]);
 
   return (
-    <div>
+    <div data-i18n-skip>
       <div className="mb-4 flex items-center justify-between">
         <div>
-          <div className="text-2xl font-semibold">Chat tư vấn nghề nghiệp</div>
+          <div className="text-2xl font-semibold">{t('chat.title')}</div>
           <div className="text-sm text-[#5B5B57]">{headerSubtitle}</div>
         </div>
         <div className="flex items-center gap-2">
@@ -429,7 +453,7 @@ export default function Chat() {
             className="btn-outline px-3 py-2 rounded-lg"
             onClick={startNewChat}
           >
-            Tạo chat mới
+            {t('chat.newChat')}
           </button>
         </div>
       </div>
@@ -442,7 +466,7 @@ export default function Chat() {
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-[260px_minmax(0,1fr)]">
         <section className="order-2 lg:order-1">
           <div className="card card-elevated p-4 animate-rise" style={{ animationDelay: '40ms' }}>
-            <div className="text-sm font-semibold mb-3">Hồ sơ cá nhân</div>
+            <div className="text-sm font-semibold mb-3">{t('chat.profile')}</div>
             <ProfileForm
               key={profileInitial ? 'loaded' : 'empty'}
               onSave={saveProfile}
@@ -453,13 +477,13 @@ export default function Chat() {
             />
             {!isLoggedIn && !IS_OFFLINE && (
               <div className="text-xs text-[#5B5B57] mt-2">
-                Bạn cần đăng nhập để lưu hồ sơ, bắt đầu chat và lưu lịch sử hội thoại.
+                {t('chat.needLogin')}
               </div>
             )}
           </div>
           <div className="mt-4 card p-4">
             <div className="flex items-center justify-between mb-2">
-              <div className="text-sm font-semibold">Lịch sử hội đáp</div>
+              <div className="text-sm font-semibold">{t('chat.history')}</div>
               {(token || (IS_OFFLINE && userId)) && history.length > 0 && (
                 <button
                   className="text-xs text-[#D64545]"
@@ -474,7 +498,7 @@ export default function Chat() {
                     setCompleted(false);
                   }}
                 >
-                  Xóa tất cả
+                  {t('chat.deleteAll')}
                 </button>
               )}
             </div>
@@ -484,14 +508,14 @@ export default function Chat() {
               {/* Login Prompt for Guest Users */}
               {(!token && !userId && IS_OFFLINE) || (!token && !IS_OFFLINE) ? (
                 <div className="text-center py-4 bg-[#F7F5F2] rounded-lg">
-                  <div className="mb-2">Đăng ký/đăng nhập để bắt đầu chat và lưu lịch sử</div>
+                  <div className="mb-2">{t('chat.loginPrompt')}</div>
                   <Link to="/auth" className="btn-primary inline-block px-3 py-1 rounded">
-                    Đăng nhập ngay
+                    {t('chat.loginNow')}
                   </Link>
                 </div>
               ) : (
                 <>
-                  {history.length === 0 && <div>Chưa có hội đáp.</div>}
+                  {history.length === 0 && <div>{t('chat.noHistory')}</div>}
                   {history.map((h) => (
                     <div key={h.conversation_id} className="flex w-full items-center justify-between rounded-md border border-transparent hover:border-[#E2D8C8] px-2 py-1">
                       <div className="flex-1">
@@ -500,7 +524,7 @@ export default function Chat() {
                             className="w-full rounded-md border border-[#E2D8C8] px-2 py-1 text-xs"
                             value={titleDraft}
                             onChange={(e) => setTitleDraft(e.target.value)}
-                            placeholder="Nhập tên cuộc trò chuyện"
+                            placeholder={t('chat.renamePlaceholder')}
                           />
                         ) : (
                           <button
@@ -514,7 +538,7 @@ export default function Chat() {
                           </button>
                         )}
                       </div>
-                      <div className="ml-2 text-xs">{h.message_count} tin</div>
+                      <div className="ml-2 text-xs">{t('chat.messagesCount', { count: h.message_count })}</div>
                       {editingId === h.conversation_id ? (
                         <>
                           <button
@@ -524,13 +548,13 @@ export default function Chat() {
                               setEditingId(null);
                             }}
                           >
-                            Lưu
+                            {t('chat.save')}
                           </button>
                           <button
                             className="ml-2 text-xs text-[#5B5B57]"
                             onClick={() => setEditingId(null)}
                           >
-                            Hủy
+                            {t('chat.cancel')}
                           </button>
                         </>
                       ) : (
@@ -551,7 +575,7 @@ export default function Chat() {
                                   setMenuId(null);
                                 }}
                               >
-                                Đổi tên
+                                {t('chat.rename')}
                               </button>
                               <button
                                 className="block w-full px-3 py-2 text-left text-xs text-[#D64545] hover:bg-[#F7F5F2]"
@@ -560,7 +584,7 @@ export default function Chat() {
                                   await deleteConversation(h.conversation_id);
                                 }}
                               >
-                                Xóa chat
+                                {t('chat.deleteChat')}
                               </button>
                             </div>
                           )}
@@ -583,24 +607,22 @@ export default function Chat() {
               suggestedQuestions={suggestedQuestions}
               suggestionType={suggestionType}
               showHelloHint={!helloSent}
-              showFollowUp={completed && recommendations.length > 0}
+              showFollowUp={false}
               onFollowUp={requestMoreQuestions}
-              disabled={!isLoggedIn || !profileComplete || chatLocked}
+              disabled={!isLoggedIn || !profileComplete}
               placeholder={
                 !isLoggedIn
-                  ? "Vui lòng đăng nhập để bắt đầu chat..."
+                  ? t('chat.loginToStart')
                   : !profileComplete
-                    ? "Vui lòng điền hồ sơ bên trái để bắt đầu..."
-                    : chatLocked
-                      ? "Chat đã khóa. Nhấn 'Chưa hài lòng? Hỏi tiếp' để mở lại."
-                      : "Nhập tin nhắn..."
+                    ? t('chat.fillProfile')
+                    : t('chat.typeMessage')
               }
             />
           </div>
           <div className="mt-4 card p-4 animate-rise" style={{ animationDelay: '100ms' }}>
-            <div className="text-sm font-semibold mb-3">Biểu đồ xác suất nghề nghiệp (Top 10)</div>
+            <div className="text-sm font-semibold mb-3">{t('chat.chartTitle')}</div>
             {recommendations.length === 0 && (
-              <div className="text-sm text-[#5B5B57]">Chưa có dữ liệu để hiển thị biểu đồ.</div>
+              <div className="text-sm text-[#5B5B57]">{t('chat.noChartData')}</div>
             )}
             {recommendations.length > 0 && (
               <div className="space-y-3">
@@ -608,7 +630,7 @@ export default function Chat() {
                   const percent = resolveRecommendationPercent(r);
                   return (
                     <div key={r.career_name} className="flex items-center gap-3">
-                      <div className="w-32 text-xs font-medium truncate">{r.career_name}</div>
+                      <div className="w-32 text-xs font-medium truncate"><TranslatedCareerName name={r.career_name} /></div>
                       <div className="flex-1 h-2 rounded-full bg-[#EFEAE2] overflow-hidden">
                         <div
                           className="h-full rounded-full bg-[var(--c-accent)] transition-all"
@@ -628,14 +650,14 @@ export default function Chat() {
                 {(() => {
                   const percent = resolveRecommendationPercent(bestCareer);
                   return (
-                    <>Nghề phù hợp nhất: {bestCareer.career_name} ({percent.toFixed(1)}%)</>
+                    <>{t('chat.bestMatch')}: {translatedBestCareerName} ({percent.toFixed(1)}%)</>
                   );
                 })()}
               </div>
             )}
             <div className="space-y-3">
               {recommendations.length === 0 && (
-                <div className="text-sm text-[#5B5B57]">Chưa có gợi ý. Hãy trả lời vài câu hỏi.</div>
+                <div className="text-sm text-[#5B5B57]">{t('chat.noSuggestions')}</div>
               )}
               {recommendations.map((r, idx) => (
                 <ResultCard
@@ -647,19 +669,19 @@ export default function Chat() {
               ))}
             </div>
             {recommendations.length > 0 && (
-              <div className="text-xs text-[#5B5B57] mt-2">Đang hiển thị {recommendations.length} nghề có xác suất cao nhất.</div>
+              <div className="text-xs text-[#5B5B57] mt-2">{t('chat.showingTop', { count: recommendations.length })}</div>
             )}
           </div>
 
           <div className="mt-4 card card-soft p-4 animate-rise" style={{ animationDelay: '160ms' }}>
-            <div className="text-sm font-semibold mb-2">Admin Editor</div>
-            <div className="text-xs text-[#7A6D5B]">Cập nhật kịch bản, nodes, edges</div>
+            <div className="text-sm font-semibold mb-2">{t('chat.adminEditor')}</div>
+            <div className="text-xs text-[#7A6D5B]">{t('chat.adminEditorDesc')}</div>
             {user?.user_type === 'admin' ? (
               <Link to="/admin" className="btn-primary mt-3 inline-block px-3 py-2 rounded-lg">
-                Mở Scenario Editor
+                {t('chat.openScenarioEditor')}
               </Link>
             ) : (
-              <div className="mt-3 text-xs text-[#5B5B57]">Chỉ dành cho tài khoản admin.</div>
+              <div className="mt-3 text-xs text-[#5B5B57]">{t('chat.adminOnly')}</div>
             )}
           </div>
         </section>

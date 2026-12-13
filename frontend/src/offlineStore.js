@@ -43,7 +43,7 @@ const SUBJECTS = [
 ];
 
 const SUBJECT_TOPICS = {
-  math: ['đại số', 'hình học', 'xác suất', 'tổ hợp', 'giải tích', 'toán ứng dụng', 'thống kê', 'toán rời rạc'],
+  math: ['đại số', 'hình học', 'tổ hợp', 'giải tích', 'toán ứng dụng', 'thống kê', 'toán rời rạc'],
   physics: ['cơ học', 'điện', 'quang', 'nhiệt', 'vật lý hiện đại', 'dao động', 'điện từ', 'quang học'],
   chemistry: ['hóa hữu cơ', 'hóa vô cơ', 'phân tích', 'hóa sinh', 'hóa môi trường', 'công nghệ hóa', 'phản ứng', 'dung dịch'],
   literature: ['văn học Việt Nam', 'văn học nước ngoài', 'nghị luận', 'kỹ năng viết', 'phân tích tác phẩm', 'ngôn ngữ học', 'phê bình', 'sáng tác'],

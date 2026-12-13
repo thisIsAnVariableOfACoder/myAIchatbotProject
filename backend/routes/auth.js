@@ -1,50 +1,38 @@
-// FILE: backend/routes/auth.js
-
 const express = require('express');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
+const { ObjectId } = require('mongodb');
 const router = express.Router();
 const { JWT_SECRET, ADMIN_EMAIL } = require('../config');
 const { requireAuth } = require('../middleware/auth');
 const { mirrorUserAccount } = require('../services/userDataStore');
+const { COLLECTIONS, getDb, toObjectId, escapeRegExp } = require('../services/dbAdapter');
+const { validateEmail, evaluatePassword } = require('../utils/authValidation');
 
-function hasColumn(tableName, columnName) {
-  return new Promise((resolve) => {
-    if (!global.db) return resolve(false);
-    global.db.all(`PRAGMA table_info(${tableName})`, (err, rows) => {
-      if (err || !Array.isArray(rows)) return resolve(false);
-      resolve(rows.some((col) => col?.name === columnName));
-    });
-  });
+async function usersCollection() {
+  const db = await getDb();
+  return db.collection(COLLECTIONS.users);
+}
+
+function serializeUser(doc) {
+  if (!doc) return null;
+  return {
+    id: String(doc._id),
+    email: doc.email,
+    username: doc.username || null,
+    password_hash: doc.password_hash || '',
+    user_type: doc.user_type || 'high_school',
+    created_at: doc.created_at,
+    last_login: doc.last_login || null
+  };
 }
 
 function updateLastLogin(userId) {
-  if (!global.db || !userId) return;
-  global.db.run(
-    "UPDATE users SET last_login = datetime('now') WHERE id = ?",
-    [userId],
-    () => {}
-  );
-}
-
-function dbGet(query, params = []) {
-  return new Promise((resolve, reject) => {
-    if (!global.db) return resolve(null);
-    global.db.get(query, params, (err, row) => {
-      if (err) return reject(err);
-      resolve(row || null);
-    });
-  });
-}
-
-function dbRun(query, params = []) {
-  return new Promise((resolve, reject) => {
-    if (!global.db) return reject(new Error('Database not initialized'));
-    global.db.run(query, params, function (err) {
-      if (err) return reject(err);
-      resolve(this);
-    });
-  });
+  const oid = toObjectId(userId);
+  if (!oid) return;
+  usersCollection()
+    .then((collection) => collection.updateOne({ _id: oid }, { $set: { last_login: new Date() } }))
+    .catch(() => {});
 }
 
 function getEmailLocalPart(value) {
@@ -56,20 +44,17 @@ function getEmailLocalPart(value) {
 }
 
 async function getUserById(userId) {
-  if (!userId) return null;
-  return dbGet(
-    'SELECT id, email, username, password_hash, user_type FROM users WHERE id = ? LIMIT 1',
-    [userId]
-  );
+  const oid = toObjectId(userId);
+  if (!oid) return null;
+  const collection = await usersCollection();
+  return serializeUser(await collection.findOne({ _id: oid }));
 }
 
 async function getUserByEmail(email) {
   const normalized = String(email || '').trim().toLowerCase();
   if (!normalized) return null;
-  return dbGet(
-    'SELECT id, email, username, password_hash, user_type FROM users WHERE lower(email) = ? ORDER BY id DESC LIMIT 1',
-    [normalized]
-  );
+  const collection = await usersCollection();
+  return serializeUser(await collection.findOne({ email: normalized }));
 }
 
 async function syncUserMirror(userRow, source = 'auth_sync', options = {}) {
@@ -90,111 +75,118 @@ async function syncUserMirror(userRow, source = 'auth_sync', options = {}) {
   }
 }
 
-async function findUserForLogin(identifier, usernameExists) {
-  let user = await dbGet('SELECT * FROM users WHERE lower(email) = ?', [identifier]);
+async function findUserForLogin(identifier) {
+  const collection = await usersCollection();
+  let user = await collection.findOne({ email: identifier });
 
-  if (!user && usernameExists) {
-    user = await dbGet('SELECT * FROM users WHERE lower(username) = ?', [identifier]);
+  if (!user) {
+    user = await collection.findOne({
+      username: { $regex: new RegExp(`^${escapeRegExp(identifier)}$`, 'i') }
+    });
   }
 
-  // Legacy fallback: allow login by email local-part (before @) for old accounts without username
   if (!user && !identifier.includes('@')) {
-    user = await dbGet(
-      `SELECT *
-       FROM users
-       WHERE lower(
-         substr(
-           email,
-           1,
-           CASE
-             WHEN instr(email, '@') > 0 THEN instr(email, '@') - 1
-             ELSE length(email)
-           END
-         )
-       ) = ?
-       LIMIT 1`,
-      [identifier]
-    );
+    user = await collection.findOne({
+      email: { $regex: new RegExp(`^${escapeRegExp(identifier)}@`, 'i') }
+    });
   }
 
-  return user || null;
+  return serializeUser(user);
 }
 
 router.post('/register', async (req, res) => {
   try {
-    console.log('Register request body:', JSON.stringify(req.body));
     const { username, email, password, user_type } = req.body;
-    
-    // Determine primary identifier and email
+
     let primaryIdentifier = username || email;
     let normalizedEmail = email ? String(email).trim().toLowerCase() : null;
-    
-    // If no email provided, use username as email (for backward compatibility)
+
     if (!normalizedEmail) {
       normalizedEmail = String(primaryIdentifier).trim().toLowerCase();
     }
-    
+
     const normalizedUsername = username ? String(username).trim() : null;
-    
+
     if (!primaryIdentifier || typeof primaryIdentifier !== 'string' || primaryIdentifier.trim() === '') {
       console.log('Register failed: identifier missing');
       return res.status(400).json({ success: false, error: 'Username hoặc email là bắt buộc' });
     }
-    
+
     if (!password || typeof password !== 'string' || password.trim() === '') {
       console.log('Register failed: password missing');
       return res.status(400).json({ success: false, error: 'Mật khẩu là bắt buộc' });
     }
-    
+
+    const emailValidation = validateEmail(normalizedEmail);
+    if (!email || !emailValidation.valid) {
+      return res.status(400).json({ success: false, error: emailValidation.error || 'Email chưa đúng định dạng' });
+    }
+
+    const passwordStrength = evaluatePassword(password);
+    if (!passwordStrength.acceptable) {
+      return res.status(400).json({
+        success: false,
+        error: 'Mật khẩu chưa đủ mạnh: cần tối thiểu 8 ký tự, gồm chữ thường, chữ hoa, số, ký tự đặc biệt và không chứa khoảng trắng'
+      });
+    }
+
+    const confirmPassword = req.body.confirm_password ?? req.body.confirmPassword ?? req.body.retype_password;
+    if (typeof confirmPassword !== 'undefined' && confirmPassword !== password) {
+      return res.status(400).json({ success: false, error: 'Mật khẩu nhập lại không khớp' });
+    }
+
     if (normalizedEmail === String(ADMIN_EMAIL || '').trim().toLowerCase()) {
       console.log('Register failed: admin email');
       return res.status(400).json({ success: false, error: 'Tài khoản admin là cố định, không thể tạo mới' });
     }
-    
+
     if (user_type === 'admin') {
       console.log('Register failed: user_type is admin');
       return res.status(400).json({ success: false, error: 'Không thể tạo tài khoản admin' });
     }
-    
+
     const passwordHash = await bcrypt.hash(password, 10);
     const userType = user_type || 'high_school';
-    const usernameExists = await hasColumn('users', 'username');
 
     let loginName = normalizedUsername || getEmailLocalPart(normalizedEmail) || normalizedEmail;
     if (!loginName) {
       loginName = normalizedEmail;
     }
-    
+
     console.log('Registering user:', { email: normalizedEmail, username: normalizedUsername });
 
-    // Check duplicates (case-insensitive)
-    const existingUser = usernameExists
-      ? await dbGet('SELECT id FROM users WHERE lower(email) = ? OR lower(username) = ?', [normalizedEmail, loginName.toLowerCase()])
-      : await dbGet('SELECT id FROM users WHERE lower(email) = ?', [normalizedEmail]);
+    const collection = await usersCollection();
+    const existingUser = await collection.findOne({
+      $or: [
+        { email: normalizedEmail },
+        { username: { $regex: new RegExp(`^${escapeRegExp(loginName)}$`, 'i') } }
+      ]
+    });
 
     if (existingUser) {
       console.log('Register failed: User already exists');
       return res.status(400).json({ success: false, error: 'Tài khoản đã tồn tại' });
     }
 
-    // Insert new user (fallback if username column chưa có trên production DB)
-    const insertQuery = usernameExists
-      ? 'INSERT INTO users (email, username, password_hash, user_type) VALUES (?, ?, ?, ?)'
-      : 'INSERT INTO users (email, password_hash, user_type) VALUES (?, ?, ?)';
-    const insertParams = usernameExists
-      ? [normalizedEmail, loginName, passwordHash, userType]
-      : [normalizedEmail, passwordHash, userType];
-
-    const result = await dbRun(insertQuery, insertParams);
-
-    // Defensive for cloud drivers: lastID can be missing even when insert succeeded.
-    let insertedUser = null;
-    if (result?.lastID) {
-      insertedUser = await getUserById(result.lastID);
+    const newId = new ObjectId();
+    try {
+      await collection.insertOne({
+        _id: newId,
+        email: normalizedEmail,
+        username: loginName,
+        password_hash: passwordHash,
+        user_type: userType,
+        created_at: new Date(),
+        last_login: null
+      });
+    } catch (insertError) {
+      if (insertError && insertError.code === 11000) {
+        return res.status(400).json({ success: false, error: 'Tài khoản đã tồn tại' });
+      }
+      throw insertError;
     }
-    if (!insertedUser) {
-      insertedUser = await getUserByEmail(normalizedEmail);
-    }
+
+    const insertedUser = await getUserById(String(newId)) || await getUserByEmail(normalizedEmail);
     if (!insertedUser?.id) {
       throw new Error('Đăng ký thất bại: user chưa được lưu vào database');
     }
@@ -206,6 +198,9 @@ router.post('/register', async (req, res) => {
     const resolvedUserType = insertedUser.user_type || userType;
     const resolvedUsername = insertedUser.username || loginName || getEmailLocalPart(normalizedEmail) || normalizedEmail;
 
+    // The primary user is already persisted in `users`; the mirror copy in
+    // the same MongoDB database is best-effort and must not turn a successful
+    // registration into a 500 (which would make the account look uncreated).
     await syncUserMirror(
       {
         ...insertedUser,
@@ -213,8 +208,7 @@ router.post('/register', async (req, res) => {
         user_type: resolvedUserType,
         password_hash: insertedUser.password_hash || passwordHash
       },
-      'auth_register',
-      { strict: true }
+      'auth_register'
     );
 
     const token = jwt.sign({
@@ -245,24 +239,21 @@ router.post('/register', async (req, res) => {
 router.post('/login', async (req, res) => {
   try {
     const { username, email, password } = req.body;
-    // Normalize identifier - accept both username and email
     const identifier = (username || email || '').trim().toLowerCase();
-    const usernameExists = await hasColumn('users', 'username');
-    
+
     if (!identifier) {
       return res.status(400).json({ success: false, error: 'Username hoặc email là bắt buộc' });
     }
-    
+
     if (!password || typeof password !== 'string' || password.trim() === '') {
       return res.status(400).json({ success: false, error: 'Mật khẩu là bắt buộc' });
     }
-    
-    const user = await findUserForLogin(identifier, usernameExists);
+
+    const user = await findUserForLogin(identifier);
     if (!user) {
       return res.status(401).json({ success: false, error: 'Tài khoản không tồn tại. Vui lòng đăng ký trước.' });
     }
 
-    // Verify password
     const valid = await bcrypt.compare(password, user.password_hash || '');
     if (!valid) {
       return res.status(401).json({ success: false, error: 'Sai mật khẩu' });
@@ -270,7 +261,7 @@ router.post('/login', async (req, res) => {
 
     updateLastLogin(user.id);
 
-    const resolvedUsername = (usernameExists ? user.username : null) || getEmailLocalPart(user.email) || user.email;
+    const resolvedUsername = user.username || getEmailLocalPart(user.email) || user.email;
     await syncUserMirror(
       {
         ...user,

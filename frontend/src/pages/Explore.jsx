@@ -2,8 +2,19 @@ import { useEffect, useState } from 'react';
 import JobCard from '../components/JobCard';
 import { IS_OFFLINE } from '../config';
 import { api } from '../api';
+import { useLanguage, useTranslatedTextDetailed } from '../i18n';
+
+function TranslatedOption({ value, label }) {
+  const { text } = useTranslatedTextDetailed(label, 'auto');
+  return (
+    <option value={value} data-no-translate>
+      {text}
+    </option>
+  );
+}
 
 export default function Explore() {
+  const { t } = useLanguage();
   const [jobs, setJobs] = useState([]);
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState('');
@@ -15,7 +26,7 @@ export default function Explore() {
   const [page, setPage] = useState(0);
   const [error, setError] = useState('');
 
-  const limit = 120; // Load 120 jobs by default
+  const limit = 120;
 
   useEffect(() => {
     let cancelled = false;
@@ -31,13 +42,13 @@ export default function Explore() {
         if (!cancelled) {
           setCategories([]);
           setTags([]);
-          setError('Không kết nối được máy chủ. Vui lòng cấu hình API backend.');
+          setError(t('chat.configApi'));
         }
       }
     }
     loadFilters();
     return () => { cancelled = true; };
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     setJobs([]);
@@ -71,7 +82,7 @@ export default function Explore() {
       } catch (err) {
         console.error('Explore Load Error:', err);
         if (!cancelled) {
-          setError(`Lỗi tải dữ liệu: ${err.message}`);
+          setError(t('explore.loadError', { message: err.message }));
         }
       } finally {
         setLoading(false);
@@ -79,19 +90,19 @@ export default function Explore() {
     }
     load();
     return () => { cancelled = true; };
-  }, [query, category, tag, page]);
+  }, [query, category, tag, page, t]);
 
   return (
-    <div>
+    <div data-i18n-skip>
       <div className="mb-4">
-        <div className="text-2xl font-semibold">Explore Nghề Nghiệp</div>
-        <div className="text-sm text-[#5B5B57]">Khám phá kho dữ liệu nghề nghiệp</div>
+        <div className="text-2xl font-semibold">{t('explore.title')}</div>
+        <div className="text-sm text-[#5B5B57]">{t('explore.subtitle')}</div>
       </div>
 
       <div className="card p-4 grid grid-cols-1 gap-3 md:grid-cols-[1.5fr_1fr_1fr_auto]">
         <input
           className="input-elevated px-3 py-2 text-sm transition focus:ring-2 focus:ring-[var(--c-accent)] focus:outline-none"
-          placeholder="Tìm nghề nghiệp..."
+          placeholder={t('explore.searchPlaceholder')}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
@@ -100,9 +111,9 @@ export default function Explore() {
           value={category}
           onChange={(e) => setCategory(e.target.value)}
         >
-          <option value="">Tất cả nhóm ngành</option>
+          <option value="">{t('explore.allCategories')}</option>
           {categories.map((c) => (
-            <option key={c} value={c}>{c}</option>
+            <TranslatedOption key={c} value={c} label={c} />
           ))}
         </select>
         <select
@@ -110,9 +121,9 @@ export default function Explore() {
           value={tag}
           onChange={(e) => setTag(e.target.value)}
         >
-          <option value="">Tất cả tag</option>
-          {tags.map((t) => (
-            <option key={t} value={t}>{t}</option>
+          <option value="">{t('explore.allTags')}</option>
+          {tags.map((tagItem) => (
+            <TranslatedOption key={tagItem} value={tagItem} label={String(tagItem).split('_').join(' ')} />
           ))}
         </select>
         <div className="flex items-center text-xs text-[#5B5B57]">
@@ -124,10 +135,9 @@ export default function Explore() {
         {jobs.map((job) => (
           <JobCard key={job.id} job={job} />
         ))}
-        {/* Bổ sung hiển thị các nhóm ngành và nghề nghiệp thực tế (trừ giáo dục) */}
         {jobs.length === 0 && (
           <div className="text-sm text-[#5B5B57]">
-            Hiện chưa có dữ liệu nghề nghiệp cho nhóm ngành này. Vui lòng chọn nhóm ngành khác để khám phá thêm!
+            {t('explore.emptyCategory')}
           </div>
         )}
       </div>
@@ -137,7 +147,7 @@ export default function Explore() {
       )}
 
       {!loading && jobs.length === 0 && (
-        <div className="mt-4 text-sm text-[#5B5B57]">Chưa có dữ liệu nghề nghiệp.</div>
+        <div className="mt-4 text-sm text-[#5B5B57]">{t('explore.noData')}</div>
       )}
 
       <div className="mt-4 flex justify-center">
@@ -147,7 +157,7 @@ export default function Explore() {
             onClick={() => setPage((p) => p + 1)}
             disabled={loading}
           >
-            {loading ? 'Đang tải...' : 'Tải thêm'}
+            {loading ? t('explore.loading') : t('explore.loadMore')}
           </button>
         )}
       </div>

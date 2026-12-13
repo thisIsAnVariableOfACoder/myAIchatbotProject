@@ -3,36 +3,33 @@ require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
 const {
   createDatabaseAdapter,
-  resolveSqliteCloudConnectionString,
-  sanitizeConnectionString
+  resolveMongoConnectionString,
+  sanitizeConnectionString,
+  getDatabaseName,
+  closeDb
 } = require('../services/dbAdapter');
 const { initDbIfNeeded } = require('../services/dbInit');
 
 const force = process.argv.includes('--force');
 
 if (force) {
-  console.warn('⚠️ --force is not supported in ONLINE-only mode. Drop/reset tables directly in SQLiteCloud dashboard if needed.');
+  console.warn('⚠️ --force is not supported in ONLINE-only mode. Drop/reset collections directly in the MongoDB dashboard (Atlas) if needed.');
 }
 
 async function main() {
   try {
-    const connectionString = resolveSqliteCloudConnectionString();
-    console.log('🌐 Initializing ONLINE database:', sanitizeConnectionString(connectionString));
+    const connectionString = resolveMongoConnectionString();
+    console.log('🌐 Initializing ONLINE MongoDB database:', sanitizeConnectionString(connectionString));
+    console.log('🌐 Database:', getDatabaseName(connectionString));
 
     const db = await createDatabaseAdapter();
-    const result = await initDbIfNeeded(db);
-    if (result.seeded) {
-      console.log('DB initialized and seeded');
-    } else {
-      console.log('DB already initialized, skip seed');
-    }
-
-    if (typeof db.close === 'function') {
-      db.close(() => {});
-    }
+    await initDbIfNeeded(db);
+    console.log('✅ MongoDB initialized (indexes, careers, jobs, admin account)');
   } catch (e) {
     console.error('DB init failed:', e.message);
-    process.exit(1);
+    process.exitCode = 1;
+  } finally {
+    await closeDb().catch(() => {});
   }
 }
 

@@ -3,6 +3,7 @@ const path = require('path');
 const https = require('https');
 const readline = require('readline');
 const { initCatalogSchema, getCatalogDb } = require('../services/careerCatalog');
+const { COLLECTIONS, closeDb } = require('../services/dbAdapter');
 
 const CSV_URL = process.env.ESCO_CSV_URL
   || 'https://raw.githubusercontent.com/tabiya-tech/tabiya-livelihoods-classifier/main/inference/files/occupations_augmented.csv';
@@ -137,12 +138,6 @@ function buildTags(title, groupTitle) {
   return Array.from(new Set(tokens)).slice(0, 8);
 }
 
-function run(db, sql, params = []) {
-  return new Promise((resolve, reject) => {
-    db.run(sql, params, (err) => (err ? reject(err) : resolve()));
-  });
-}
-
 function download(url, dest) {
   return new Promise((resolve, reject) => {
     const request = https.get(url, { headers: { 'user-agent': 'career-advisor-importer' } }, (res) => {
@@ -184,12 +179,14 @@ async function main() {
   const reset = process.argv.includes('--reset');
   await initCatalogSchema();
   const db = await getCatalogDb();
+  const jobs = db.collection(COLLECTIONS.jobs);
   if (reset) {
-    await run(db, 'DELETE FROM jobs');
+    await jobs.deleteMany({});
   }
 
   const csvPath = CSV_PATH || TMP_CSV;
   if (!CSV_PATH) {
+    fs.mkdirSync(path.dirname(TMP_CSV), { recursive: true });
     await download(CSV_URL, TMP_CSV);
   }
   ensureRealCsv(csvPath);
@@ -201,9 +198,8 @@ async function main() {
   let header = null;
   let idx = {};
   let count = 0;
-  const insertSql = 'INSERT OR IGNORE INTO jobs (title, category, tags, image_url, source) VALUES (?, ?, ?, ?, ?)';
+  let ops = [];
 
-  await run(db, 'BEGIN TRANSACTION');
   for await (const line of rl) {
     if (!line.trim()) continue;
     if (line.startsWith('sep=')) {
@@ -224,15 +220,37 @@ async function main() {
     const groupTitle = idx.group >= 0 ? (row[idx.group] || '').trim() : '';
     const { category, icon } = pickCategory(title, groupTitle);
     const tags = buildTags(title, groupTitle);
-    await run(db, insertSql, [title, category, JSON.stringify(tags), icon, 'ESCO v1.1.1 (Tabiya)']);
+    ops.push({
+      updateOne: {
+        filter: { title },
+        update: {
+          $set: {
+            title,
+            category,
+            tags,
+            image_url: icon,
+            source: 'ESCO v1.1.1 (Tabiya)'
+          },
+          $setOnInsert: { created_at: new Date() }
+        },
+        upsert: true
+      }
+    });
     count += 1;
+    if (ops.length >= 500) {
+      await jobs.bulkWrite(ops, { ordered: false });
+      ops = [];
+    }
     if (count % 2000 === 0) {
       console.log(`Imported ${count} occupations...`);
     }
   }
 
-  await run(db, 'COMMIT');
-  console.log(`Imported ${count} ESCO occupations into career_catalog.db`);
+  if (ops.length) {
+    await jobs.bulkWrite(ops, { ordered: false });
+  }
+  console.log(`Imported ${count} ESCO occupations into MongoDB (${COLLECTIONS.jobs})`);
+  await closeDb().catch(() => {});
 }
 
 main().catch((err) => {

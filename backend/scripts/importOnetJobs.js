@@ -3,6 +3,7 @@ const path = require('path');
 const https = require('https');
 const AdmZip = require('adm-zip');
 const { initCatalogSchema, getCatalogDb } = require('../services/careerCatalog');
+const { COLLECTIONS, closeDb } = require('../services/dbAdapter');
 
 const ZIP_URL = process.env.ONET_ZIP_URL || 'https://www.onetcenter.org/dl_files/database/db_30_1_text.zip';
 const TMP_ZIP = path.join(__dirname, '..', 'database', 'onet_text.zip');
@@ -61,11 +62,13 @@ async function main() {
   const reset = process.argv.includes('--reset');
   await initCatalogSchema();
   const db = await getCatalogDb();
+  const jobs = db.collection(COLLECTIONS.jobs);
   if (reset) {
-    await run(db, 'DELETE FROM jobs');
+    await jobs.deleteMany({});
   }
 
   const zipBuffer = await download(ZIP_URL);
+  fs.mkdirSync(path.dirname(TMP_ZIP), { recursive: true });
   fs.writeFileSync(TMP_ZIP, zipBuffer);
 
   const zip = new AdmZip(TMP_ZIP);
@@ -77,8 +80,8 @@ async function main() {
   const lines = content.split(/\r?\n/);
   lines.shift(); // header
 
-  const query = 'INSERT OR IGNORE INTO jobs (title, category, tags, image_url, source) VALUES (?, ?, ?, ?, ?)';
   let count = 0;
+  const ops = [];
 
   for (const line of lines) {
     if (!line.trim()) continue;
@@ -88,11 +91,35 @@ async function main() {
     const category = SOC_MAJOR_GROUPS[major] || 'Other';
     const tags = buildTags(title, description);
     const imageUrl = CATEGORY_ICON[category] || '/career-icons/default.svg';
-    await run(db, query, [title.trim(), category, JSON.stringify(tags), imageUrl, 'O*NET 30.1']);
-    count += 1;
+    ops.push({
+      updateOne: {
+        filter: { title: title.trim() },
+        update: {
+          $set: {
+            title: title.trim(),
+            category,
+            tags,
+            image_url: imageUrl,
+            source: 'O*NET 30.1'
+          },
+          $setOnInsert: { created_at: new Date() }
+        },
+        upsert: true
+      }
+    });
+    if (ops.length >= 500) {
+      await jobs.bulkWrite(ops, { ordered: false });
+      count += ops.length;
+      ops.length = 0;
+    }
+  }
+  if (ops.length) {
+    await jobs.bulkWrite(ops, { ordered: false });
+    count += ops.length;
   }
 
-  console.log(`Imported ${count} jobs into career_catalog.db`);
+  console.log(`Imported ${count} jobs into MongoDB (${COLLECTIONS.jobs})`);
+  await closeDb().catch(() => {});
 }
 
 function buildTags(title, description) {
@@ -103,12 +130,6 @@ function buildTags(title, description) {
     .filter(Boolean);
   const unique = Array.from(new Set(tokens));
   return unique.slice(0, 6);
-}
-
-function run(db, sql, params = []) {
-  return new Promise((resolve, reject) => {
-    db.run(sql, params, (err) => (err ? reject(err) : resolve()));
-  });
 }
 
 function download(url) {

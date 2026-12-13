@@ -28,3 +28,6 @@ frontend/.env.*
 playwright-report/
 test-results/
 .playwright/
+backend/.env
+
+.kilo

@@ -12,6 +12,63 @@ const {
 } = require('../services/questionEngine');
 const { matchCareerAsync } = require('../services/matcher');
 const llmScorer = require('../services/llmScorer');
+const { cleanBotReplyText, extractSuggestedQuestionsFromText } = llmScorer;
+const { detectLanguageFromTexts } = require('../services/languageDetector');
+
+const FALLBACK_TEXTS = {
+    vi: {
+        noted: "Tôi đã ghi nhận ý kiến của bạn. Bạn muốn trao đổi thêm về chủ đề gì không?",
+        notEnough: "Tôi chưa có đủ thông tin để đưa ra gợi ý cụ thể."
+    },
+    en: {
+        noted: "Got it, thanks for sharing. What else would you like to discuss?",
+        notEnough: "I don't have enough information yet to give specific suggestions."
+    },
+    es: {
+        noted: "Entendido, gracias por compartir. ¿Sobre qué otro tema te gustaría hablar?",
+        notEnough: "Todavía no tengo suficiente información para dar sugerencias concretas."
+    },
+    fr: {
+        noted: "C'est noté, merci pour votre partage. De quel autre sujet souhaitez-vous parler ?",
+        notEnough: "Je n'ai pas encore assez d'informations pour donner des suggestions précises."
+    },
+    de: {
+        noted: "Verstanden, danke fürs Teilen. Über welches Thema möchtest du sonst noch sprechen?",
+        notEnough: "Ich habe noch nicht genug Informationen, um konkrete Vorschläge zu machen."
+    },
+    pt: {
+        noted: "Entendi, obrigado por compartilhar. Sobre qual outro assunto você quer conversar?",
+        notEnough: "Ainda não tenho informações suficientes para dar sugestões concretas."
+    },
+    it: {
+        noted: "Capito, grazie per aver condiviso. Di cos'altro vorresti parlare?",
+        notEnough: "Non ho ancora abbastanza informazioni per dare suggerimenti concreti."
+    },
+    id: {
+        noted: "Dimengerti, terima kasih atas tanggapanmu. Tentang apa lagi yang ingin kamu bahas?",
+        notEnough: "Saya belum punya cukup informasi untuk memberikan saran yang spesifik."
+    },
+    nl: {
+        noted: "Begrepen, bedankt voor het delen. Waar wil je verder nog over praten?",
+        notEnough: "Ik heb nog niet genoeg informatie om concrete suggesties te geven."
+    }
+};
+
+function fallbackTextsFor(textsNewestFirst) {
+    const detected = detectLanguageFromTexts(textsNewestFirst);
+    return FALLBACK_TEXTS[detected?.code] || FALLBACK_TEXTS.en;
+}
+
+function cleanAiReply(aiReply, fallbackText) {
+    const raw = aiReply?.bot_reply || fallbackText || '';
+    const cleaned = cleanBotReplyText(raw) || raw;
+    const suggestions = Array.from(new Set([
+        ...(Array.isArray(aiReply?.suggested_questions) ? aiReply.suggested_questions : []),
+        ...(Array.isArray(aiReply?.options) ? aiReply.options : []),
+        ...extractSuggestedQuestionsFromText(raw)
+    ]));
+    return { bot_reply: cleaned, suggested_questions: suggestions };
+}
 
 // Minimum and maximum number of questions before allowing career conclusion
 const MIN_QUESTIONS = 10;
@@ -37,7 +94,8 @@ router.post('/start', async (req, res) => {
             currentMessage: "Xin chào! Bạn có thể giúp gì cho tôi?"
         });
 
-        const botReply = aiReply?.bot_reply || "Chào bạn! Tôi có thể giúp gì cho bạn hôm nay?";
+        const cleanedStart = cleanAiReply(aiReply, "Chào bạn! Tôi có thể giúp gì cho bạn hôm nay?");
+        const botReply = cleanedStart.bot_reply;
         state.lastQuestionText = botReply;
 
         res.json({
@@ -50,7 +108,7 @@ router.post('/start', async (req, res) => {
                 text: botReply,
                 type: 'text',
                 is_ai: true,
-                options: aiReply?.suggested_questions || []
+                options: cleanedStart.suggested_questions || []
             },
             canRefine: false,
             isAiAgent: true,
@@ -92,7 +150,7 @@ router.post('/answer', async (req, res) => {
         const isFollowUpQuestion = llmScorer.isFollowUpCareerQuestion(answer);
         
         // Determine if we should provide career conclusion
-        const shouldCheckConclusion = totalAnswers >= MIN_QUESTIONS;
+        const shouldCheckConclusion = totalAnswers >= 1;
         
         let aiReply;
         let careerConclusion = false;
@@ -121,26 +179,25 @@ router.post('/answer', async (req, res) => {
         }
 
         if (aiReply) {
-            state.lastQuestionText = aiReply.bot_reply;
+            const cleanedReply = cleanAiReply(aiReply, '');
+            state.lastQuestionText = cleanedReply.bot_reply;
             
-            // Check if we should provide career recommendations
             const shouldProvideRecommendations = 
                 careerConclusion || 
-                (totalAnswers >= MAX_QUESTIONS) ||
-                (shouldCheckConclusion && Object.keys(careerScores).length > 0);
+                Object.keys(careerScores).length > 0;
             
             return res.json({
                 success: true,
                 conversationId,
-                message: aiReply.bot_reply,
+                message: cleanedReply.bot_reply,
                 question: {
                     id: `ai_${state.answers.length + 1}`,
-                    text: aiReply.bot_reply,
+                    text: cleanedReply.bot_reply,
                     type: 'text',
                     is_ai: true,
-                    options: aiReply.suggested_questions || []
+                    options: cleanedReply.suggested_questions || []
                 },
-                completed: careerConclusion,
+                completed: false,
                 isAiAgent: true,
                 careerInfo: {
                     totalAnswers,
@@ -159,13 +216,13 @@ router.post('/answer', async (req, res) => {
         }
 
         // Fallback
-        const fallback = "Tôi đã ghi nhận ý kiến của bạn. Bạn muốn trao đổi thêm về chủ đề gì không?";
+        const fallback = fallbackTextsFor([answer, ...[...history].reverse().map((h) => h.a || '')]).noted;
         res.json({
             success: true,
             conversationId,
             message: fallback,
             question: null,
-            completed: true,
+            completed: false,
             isAiAgent: true,
             careerInfo: {
                 totalAnswers,
@@ -189,14 +246,16 @@ router.post('/recommendations', async (req, res) => {
         const state = getConversationState(conversationId);
         const history = state.answers.map(a => ({ q: a.question, a: a.answer }));
 
+        const historyLanguage = detectLanguageFromTexts([...[...history].reverse().map((h) => h.a || '')]);
         const aiReply = await llmScorer.generateAgentChatReply({
             history,
-            currentMessage: "Dựa trên cuộc trò chuyện của chúng ta, bạn có gợi ý gì cho tôi không?"
+            currentMessage: "Dựa trên cuộc trò chuyện của chúng ta, bạn có gợi ý gì cho tôi không?",
+            language: historyLanguage
         });
 
         res.json({
             success: true,
-            message: aiReply?.bot_reply || "Tôi chưa có đủ thông tin để đưa ra gợi ý cụ thể.",
+            message: cleanAiReply(aiReply, (FALLBACK_TEXTS[historyLanguage?.code] || FALLBACK_TEXTS.en).notEnough).bot_reply,
             recommendations: [],
             isAiRefined: true
         });

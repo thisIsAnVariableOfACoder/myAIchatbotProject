@@ -94,7 +94,7 @@ router.get('/jobs', async (req, res) => {
     const { q, category, tag, limit, offset } = req.query;
     console.log(`[Explore] Request: limit=${limit}, offset=${offset}`);
 
-    console.log('[Explore] Provider: SQLiteCloud');
+    console.log('[Explore] Provider: MongoDB');
 
     // Force default limit to 120 if not specified
     const effectiveLimit = limit ? Number(limit) : 120;

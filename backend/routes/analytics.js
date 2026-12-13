@@ -1,57 +1,53 @@
-// FILE: backend/routes/analytics.js
-
 const express = require('express');
 const router = express.Router();
 const { requireAdmin } = require('../middleware/auth');
+const { COLLECTIONS, getDb } = require('../services/dbAdapter');
 
-router.get('/summary', requireAdmin, (req, res) => {
+function dateRange(start, end) {
+  const from = start ? new Date(start) : new Date('2020-01-01T00:00:00Z');
+  const to = end ? new Date(end) : new Date('2030-12-31T23:59:59Z');
+  return { created_at: { $gte: from, $lte: to } };
+}
+
+async function getCount(db, collectionName, start, end) {
+  return db.collection(collectionName).countDocuments(dateRange(start, end));
+}
+
+async function getConversationCount(db, start, end) {
+  const ids = await db.collection(COLLECTIONS.chatMessages).distinct(
+    'conversation_id',
+    dateRange(start, end)
+  );
+  return ids.length;
+}
+
+async function getTopCareers(db, start, end) {
+  return db.collection(COLLECTIONS.recommendations).aggregate([
+    { $match: dateRange(start, end) },
+    { $group: { _id: '$career_name', count: { $sum: 1 } } },
+    { $sort: { count: -1 } },
+    { $limit: 5 },
+    { $project: { _id: 0, career_name: '$_id', count: 1 } }
+  ]).toArray();
+}
+
+router.get('/summary', requireAdmin, async (req, res) => {
   const { start_date, end_date } = req.query;
-  
-  Promise.all([
-    getCount('users', start_date, end_date),
-    getConversationCount(start_date, end_date),
-    getTopCareers(start_date, end_date)
-  ]).then(([totalUsers, totalConversations, topCareers]) => {
+
+  try {
+    const db = await getDb();
+    const [totalUsers, totalConversations, topCareers] = await Promise.all([
+      getCount(db, COLLECTIONS.users, start_date, end_date),
+      getConversationCount(db, start_date, end_date),
+      getTopCareers(db, start_date, end_date)
+    ]);
     res.json({
       success: true,
       data: { total_users: totalUsers, total_conversations: totalConversations, top_careers: topCareers }
     });
-  }).catch(err => {
+  } catch (err) {
     res.status(500).json({ success: false, error: err.message });
-  });
+  }
 });
-
-function getCount(table, start, end) {
-  return new Promise((resolve, reject) => {
-    const query = `SELECT COUNT(*) as count FROM ${table} WHERE created_at BETWEEN ? AND ?`;
-    global.db.get(query, [start || '2020-01-01', end || '2030-12-31'], (err, row) => {
-      if (err) reject(err);
-      else resolve(row.count);
-    });
-  });
-}
-
-function getConversationCount(start, end) {
-  return new Promise((resolve, reject) => {
-    const query = `SELECT COUNT(DISTINCT conversation_id) as count FROM chat_messages 
-                   WHERE created_at BETWEEN ? AND ?`;
-    global.db.get(query, [start || '2020-01-01', end || '2030-12-31'], (err, row) => {
-      if (err) reject(err);
-      else resolve(row.count);
-    });
-  });
-}
-
-function getTopCareers(start, end) {
-  return new Promise((resolve, reject) => {
-    const query = `SELECT career_name, COUNT(*) as count FROM recommendations 
-                   WHERE created_at BETWEEN ? AND ?
-                   GROUP BY career_name ORDER BY count DESC LIMIT 5`;
-    global.db.all(query, [start || '2020-01-01', end || '2030-12-31'], (err, rows) => {
-      if (err) reject(err);
-      else resolve(rows);
-    });
-  });
-}
 
 module.exports = router;

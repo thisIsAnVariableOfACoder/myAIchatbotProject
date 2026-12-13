@@ -33,7 +33,7 @@
     <!-- bullet highlights -->
     <g font-size="13" opacity="0.95">
       <text x="40" y="198">• 1000+ roles imported from O*NET</text>
-      <text x="40" y="220">• SQLiteCloud (online) for shared app data</text>
+      <text x="40" y="220">• MongoDB (online) for shared app data</text>
       <text x="40" y="242">• LLM-driven chat + rule-based matching</text>
     </g>
   </g>

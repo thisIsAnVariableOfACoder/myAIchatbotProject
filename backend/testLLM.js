@@ -9,7 +9,7 @@ const LLM_CHAT_URL = `${GROQ_BASE_URL.replace(/\/$/, '')}/chat/completions`;
 console.log('Testing Groq LLM Connection...');
 console.log('URL:', LLM_CHAT_URL);
 console.log('Model:', GROQ_MODEL);
-console.log('Token starts with:', GROQ_API_KEY ? GROQ_API_KEY.substring(0, 10) + '...' : 'MISSING');
+console.log('API key configured:', GROQ_API_KEY ? 'yes' : 'MISSING');
 
 const payload = {
     model: GROQ_MODEL,

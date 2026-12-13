@@ -1,4 +1,23 @@
-const { Database } = require('@sqlitecloud/drivers');
+const { MongoClient, ObjectId } = require('mongodb');
+
+const DEFAULT_DATABASE_NAME = 'career_advisor';
+
+const COLLECTIONS = {
+  users: 'users',
+  profiles: 'profiles',
+  chatMessages: 'chat_messages',
+  conversations: 'conversations',
+  conversationState: 'conversation_state',
+  scenarios: 'scenarios',
+  scenarioNodes: 'scenario_nodes',
+  careers: 'careers',
+  jobs: 'jobs',
+  recommendations: 'recommendations',
+  analytics: 'analytics',
+  userAccounts: 'user_accounts',
+  userChatHistory: 'user_chat_history',
+  userCareerProbabilities: 'user_career_probabilities'
+};
 
 function readEnv(...keys) {
   for (const key of keys) {
@@ -14,76 +33,56 @@ function normalizeHost(value) {
   const raw = String(value || '').trim();
   if (!raw) return '';
   return raw
-    .replace(/^https?:\/\//i, '')
-    .replace(/^sqlitecloud:\/\//i, '')
+    .replace(/^mongodb\+srv:\/\//i, '')
+    .replace(/^mongodb:\/\//i, '')
     .split('/')[0]
     .replace(/\?.*$/, '')
     .trim();
 }
 
-function normalizeProvider(value) {
-  return String(value || '').trim().toLowerCase();
-}
-
-function isRemoteDbEnabled() {
-  const provider = normalizeProvider(readEnv('DB_PROVIDER', 'DATABASE_PROVIDER'));
-  const hasDirectUrl = Boolean(
-    readEnv('SQLITECLOUD_URL', 'SQLITECLOUD_CONNECTION_STRING')
-  );
-  const hasHostParts = Boolean(
-    readEnv('SQLITECLOUD_HOST', 'SQLITECLOUD_SERVER', 'SQLITECLOUD_ENDPOINT')
-    && readEnv('SQLITECLOUD_DATABASE', 'SQLITECLOUD_DB')
-  );
-
-  if (!provider) return hasDirectUrl || hasHostParts;
-  return provider === 'sqlitecloud' || provider === 'sqlite-cloud';
+function isMongoUri(value) {
+  return /^mongodb(\+srv)?:\/\//i.test(String(value || '').trim());
 }
 
 function buildConnectionStringFromParts() {
-  const hostRaw = readEnv('SQLITECLOUD_HOST', 'SQLITECLOUD_SERVER', 'SQLITECLOUD_ENDPOINT');
+  const hostRaw = readEnv('MONGODB_HOST', 'MONGO_HOST');
   const host = normalizeHost(hostRaw);
-  const port = readEnv('SQLITECLOUD_PORT') || '8860';
-  const database = readEnv('SQLITECLOUD_DATABASE', 'SQLITECLOUD_DB');
-  const apiKey = readEnv('SQLITECLOUD_API_KEY', 'SQLITECLOUD_APIKEY', 'API_KEY');
-  const token = readEnv('SQLITECLOUD_TOKEN');
-  const username = readEnv('SQLITECLOUD_USERNAME', 'SQLITECLOUD_USER');
-  const password = readEnv('SQLITECLOUD_PASSWORD', 'SQLITECLOUD_PASS');
-  const insecure = normalizeProvider(readEnv('SQLITECLOUD_INSECURE'));
+  if (!host) return '';
 
-  if (!host || !database) return '';
+  const database = readEnv('MONGODB_DB_NAME', 'MONGODB_DATABASE', 'MONGO_DB_NAME', 'MONGO_DB')
+    || DEFAULT_DATABASE_NAME;
+  const username = readEnv('MONGODB_USERNAME', 'MONGODB_USER', 'MONGO_USERNAME', 'MONGO_USER');
+  const password = readEnv('MONGODB_PASSWORD', 'MONGO_PASSWORD');
+  const srv = ['1', 'true', 'yes'].includes(
+    String(readEnv('MONGODB_SRV') || '').trim().toLowerCase()
+  );
 
-  const hasUserPass = Boolean(username || password);
-  const authModes = Number(Boolean(apiKey)) + Number(Boolean(token)) + Number(hasUserPass);
-  if (authModes === 0) {
-    throw new Error(
-      'SQLiteCloud auth missing. Set one of: SQLITECLOUD_API_KEY, SQLITECLOUD_TOKEN, or SQLITECLOUD_USERNAME + SQLITECLOUD_PASSWORD.'
-    );
-  }
-  if (authModes > 1) {
-    throw new Error(
-      'SQLiteCloud auth conflict. Use only one auth mode: API key OR token OR username/password.'
-    );
-  }
-
-  const userInfo = hasUserPass
-    ? `${encodeURIComponent(username)}:${encodeURIComponent(password)}@`
+  const userInfo = username
+    ? `${encodeURIComponent(username)}${password ? `:${encodeURIComponent(password)}` : ''}@`
     : '';
 
-  const queryParams = [];
-  if (apiKey) queryParams.push(`apikey=${encodeURIComponent(apiKey)}`);
-  if (token) queryParams.push(`token=${encodeURIComponent(token)}`);
-  if (insecure === '1' || insecure === 'true') queryParams.push('insecure=1');
+  let hostPort = host;
+  if (!srv && !host.includes(':')) {
+    const port = readEnv('MONGODB_PORT', 'MONGO_PORT') || '27017';
+    hostPort = `${host}:${port}`;
+  }
 
-  const query = queryParams.length ? `?${queryParams.join('&')}` : '';
-  return `sqlitecloud://${userInfo}${host}:${port}/${database}${query}`;
+  const params = [];
+  const authSource = readEnv('MONGODB_AUTH_SOURCE', 'MONGO_AUTH_SOURCE');
+  if (authSource) params.push(`authSource=${encodeURIComponent(authSource)}`);
+  const query = params.length ? `?${params.join('&')}` : '';
+
+  return `mongodb${srv ? '+srv' : ''}://${userInfo}${hostPort}/${encodeURIComponent(database)}${query}`;
 }
 
-function resolveSqliteCloudConnectionString() {
-  const direct = readEnv('SQLITECLOUD_URL', 'SQLITECLOUD_CONNECTION_STRING');
+function resolveMongoConnectionString() {
+  const direct = readEnv('MONGODB_URI', 'MONGO_URI', 'MONGODB_URL', 'MONGO_URL');
   if (direct) {
-    if (!direct.toLowerCase().startsWith('sqlitecloud://')) {
+    if (!isMongoUri(direct)) {
       throw new Error(
-        'SQLITECLOUD_URL must start with "sqlitecloud://". Dashboard links (https://dashboard.sqlitecloud.io/...) are not database connection strings.'
+        'MONGODB_URI must start with "mongodb://" or "mongodb+srv://". '
+        + 'Atlas dashboard links (https://cloud.mongodb.com/...) are not connection strings: '
+        + 'use Connect -> Drivers to copy the connection string (it already contains username/password).'
       );
     }
     return direct;
@@ -93,37 +92,131 @@ function resolveSqliteCloudConnectionString() {
   if (fromParts) return fromParts;
 
   throw new Error(
-    'SQLiteCloud is required. Set SQLITECLOUD_URL (or SQLITECLOUD_CONNECTION_STRING), or SQLITECLOUD_HOST/SQLITECLOUD_SERVER + SQLITECLOUD_DATABASE + auth env vars.'
+    'MongoDB is required. Paste the full connection string into MONGODB_URI '
+    + '(mongodb+srv://<username>:<password>@<cluster>/<database>?retryWrites=true&w=majority), '
+    + 'or set MONGODB_HOST + MONGODB_PORT + MONGODB_USERNAME + MONGODB_PASSWORD + MONGODB_DB_NAME.'
+  );
+}
+
+function getDatabaseName(connectionString) {
+  const override = readEnv('MONGODB_DB_NAME', 'MONGODB_DATABASE', 'MONGO_DB_NAME', 'MONGO_DB');
+  if (override) return override;
+
+  try {
+    const uri = connectionString || resolveMongoConnectionString();
+    const parsed = new URL(uri);
+    const fromPath = parsed.pathname.replace(/^\//, '').trim();
+    if (fromPath) return decodeURIComponent(fromPath);
+  } catch {
+    return DEFAULT_DATABASE_NAME;
+  }
+  return DEFAULT_DATABASE_NAME;
+}
+
+function isMongoEnabled() {
+  return Boolean(
+    readEnv('MONGODB_URI', 'MONGO_URI', 'MONGODB_URL', 'MONGO_URL')
+    || readEnv('MONGODB_HOST', 'MONGO_HOST')
   );
 }
 
 function sanitizeConnectionString(connectionString) {
   if (!connectionString) return '';
   let masked = String(connectionString);
-  masked = masked.replace(/(apikey=)[^&]+/gi, '$1***');
-  masked = masked.replace(/(token=)[^&]+/gi, '$1***');
+  masked = masked.replace(/(mongodb(?:\+srv)?:\/\/[^:\/@]+):[^@\/]+@/i, '$1:***@');
   masked = masked.replace(/(password=)[^&]+/gi, '$1***');
-  masked = masked.replace(/(sqlitecloud:\/\/[^:\/@]+):[^@\/]+@/i, '$1:***@');
   return masked;
 }
 
-async function createDatabaseAdapter(_options = {}) {
-  const connectionString = resolveSqliteCloudConnectionString();
-  const db = new Database(connectionString);
+let cachedClient = null;
+let clientPromise = null;
 
-  await new Promise((resolve, reject) => {
-    db.get('SELECT 1 as healthcheck', (err) => (err ? reject(err) : resolve()));
-  });
+async function getMongoClient() {
+  if (cachedClient) return cachedClient;
+  if (!clientPromise) {
+    clientPromise = (async () => {
+      const connectionString = resolveMongoConnectionString();
+      const client = new MongoClient(connectionString, {
+        serverSelectionTimeoutMS: 10000,
+        maxPoolSize: 50,
+        minPoolSize: 5
+      });
+      await client.connect();
+      await client.db(getDatabaseName(connectionString)).command({ ping: 1 });
+      cachedClient = client;
+      return client;
+    })().catch((error) => {
+      clientPromise = null;
+      cachedClient = null;
+      throw error;
+    });
+  }
+  return clientPromise;
+}
 
-  db.type = 'sqlitecloud';
-  db.raw = db;
-  return db;
+async function getDb() {
+  const client = await getMongoClient();
+  return client.db(getDatabaseName());
+}
+
+async function createDatabaseAdapter() {
+  return getDb();
+}
+
+async function closeDb() {
+  clientPromise = null;
+  if (cachedClient) {
+    const client = cachedClient;
+    cachedClient = null;
+    await client.close().catch(() => {});
+  }
+}
+
+function toObjectId(value) {
+  const raw = String(value || '').trim();
+  if (!/^[0-9a-fA-F]{24}$/.test(raw)) return null;
+  try {
+    return new ObjectId(raw);
+  } catch {
+    return null;
+  }
+}
+
+function escapeRegExp(value) {
+  return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function parseJsonField(value, fallback) {
+  if (Array.isArray(value) || (value && typeof value === 'object')) return value;
+  if (typeof value === 'string') {
+    try {
+      return JSON.parse(value);
+    } catch {
+      return fallback;
+    }
+  }
+  return fallback;
+}
+
+function asArray(value) {
+  const parsed = parseJsonField(value, []);
+  return Array.isArray(parsed) ? parsed : [];
 }
 
 module.exports = {
-  isRemoteDbEnabled,
+  COLLECTIONS,
+  DEFAULT_DATABASE_NAME,
+  isMongoUri,
+  isMongoEnabled,
+  resolveMongoConnectionString,
+  getDatabaseName,
+  sanitizeConnectionString,
+  getMongoClient,
+  getDb,
   createDatabaseAdapter,
-  resolveSqliteCloudConnectionString,
-  sanitizeConnectionString
+  closeDb,
+  toObjectId,
+  escapeRegExp,
+  parseJsonField,
+  asArray
 };
-

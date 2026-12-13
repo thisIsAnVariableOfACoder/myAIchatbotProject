@@ -1,5 +1,13 @@
 const https = require('https');
 const { buildCareerRecords } = require('../data/careerLibrary');
+const { detectLanguageFromTexts, languageReplyInstruction } = require('./languageDetector');
+
+// Ưu tiên ngôn ngữ caller đã detect từ tin nhắn hiện tại; không có thì tự detect
+// (tin nhắn hiện tại trước, fallback về các tin trước trong hội thoại).
+function resolveReplyLanguage(explicitLanguage, textsNewestFirst) {
+  if (explicitLanguage && explicitLanguage.code) return explicitLanguage;
+  return detectLanguageFromTexts(textsNewestFirst);
+}
 
 // ============================================================================
 // VALIDATION LAYER - Prevent inappropriate questions for each user type
@@ -34,9 +42,12 @@ function validateQuestion(userType, question) {
   const forbidden = FORBIDDEN_KEYWORDS[safeUserType] || [];
   const questionLower = question.toLowerCase();
 
-  // Check if question contains any forbidden keywords
+  // Khớp theo ranh giới từ thay vì substring thuần: tránh chặn nhầm từ ngoại ngữ
+  // chứa chuỗi cấm bên trong (vd "producto" chứa "cto", "independent" chứa "de"...).
   for (const keyword of forbidden) {
-    if (questionLower.includes(keyword.toLowerCase())) {
+    const escaped = keyword.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(?<![\\p{L}])${escaped}(?![\\p{L}])`, 'iu');
+    if (re.test(questionLower)) {
       console.log(`[VALIDATION FAILED] userType: ${safeUserType}, forbidden keyword: "${keyword}", question: "${question}"`);
       return false;
     }
@@ -46,7 +57,7 @@ function validateQuestion(userType, question) {
   return true;
 }
 
-async function regenerateQuestionForUserType({ userType, profileText, memoryText, intent, invalidQuestion }) {
+async function regenerateQuestionForUserType({ userType, profileText, memoryText, intent, invalidQuestion, language }) {
   const safeUserType = String(userType || 'high_school');
   const repairPrompt = `Bạn là chuyên gia tư vấn hướng nghiệp.
 Nhiệm vụ: VIẾT LẠI 1 câu hỏi hướng nghiệp phù hợp userType.
@@ -66,14 +77,17 @@ Ràng buộc userType:
 BẮT BUỘC trả về JSON:
 {
   "bot_reply": "<câu hỏi phù hợp>",
-  "suggested_questions": ["<gợi ý trả lời 1>", "<gợi ý trả lời 2>"]
+  "suggested_questions": ["<gợi ý trả lời 1>", "<gợi ý trả lời 2>"],
+  "follow_up_questions": ["<câu user có thể hỏi ngược AI 1>", "<câu user có thể hỏi ngược AI 2>"]
 }`;
 
   const repairUser = `userType: ${safeUserType}
 profile: ${profileText}
 memory: ${JSON.stringify(memoryText || [])}
 intent: ${JSON.stringify(intent || {})}
-invalid_question: ${invalidQuestion}`;
+invalid_question: ${invalidQuestion}
+
+${languageReplyInstruction(resolveReplyLanguage(language, []))}`;
 
   const payload = {
     model: GROQ_MODEL,
@@ -98,10 +112,13 @@ invalid_question: ${invalidQuestion}`;
 
   const repairedOptions = normalizeSuggestedQuestions(parsed.suggested_questions)
     .filter((opt) => validateQuestion(safeUserType, opt));
+  const repairedFollowUps = normalizeSuggestedQuestions(parsed.follow_up_questions)
+    .filter((opt) => validateQuestion(safeUserType, opt));
 
   return {
     question: repairedQuestion,
-    options: repairedOptions
+    options: repairedOptions,
+    followUps: repairedFollowUps
   };
 }
 
@@ -114,7 +131,7 @@ const CAREER_CONSULTATION_PROMPT = `Bạn là CHUYÊN GIA TƯ VẤN HƯỚNG NGH
 
 NHIỆM VỤ: Khi người dùng hỏi về nghề nghiệp, bạn phải:
 1. Trả lời CHI TIẾT, CỤ THỂ về nghề nghiệp họ quan tâm
-2. Cập nhật/điều chỉnh xác suất phù hợp dựa trên thông tin mới
+2. Cập nhật/điều chỉnh độ phù hợp với nghề nghiệp dựa trên thông tin mới
 3. Đưa ra kết luận nghề nghiệp nếu đủ thông tin (không nhất thiết phải hỏi đủ 100 câu)
 4. Khuyến khích người dùng tiếp tục nếu cần thêm thông tin
 
@@ -124,9 +141,13 @@ GIỚI HẠN PHẢN HỒI:
 - KẾT LUẬN: Đưa ra kết luận khi đạt độ tin cậy cao (>= 75% match score)
 
 QUY TẮC TRẢ LỜI:
+- NGÔN NGỮ: bot_reply và suggested_questions phải bằng đúng ngôn ngữ người dùng đang dùng trong tin nhắn gần nhất (bất kỳ ngôn ngữ nào), không mặc định tiếng Việt.
+- suggested_questions (nếu có) phải là câu hỏi người dùng hỏi ngược lại AI để xin tư vấn (ví dụ "Nghề này cần học gì?", "Làm sao để theo nghề này?"). TUYỆT ĐỐI KHÔNG dùng câu phỏng vấn ngược lại người dùng như "Bạn giỏi môn gì?", "Bạn đang học ngành gì?" làm gợi ý — đó là việc của bot trong bot_reply.
+- Nếu người dùng mới chỉ chào hỏi/hỏi vu vơ/chưa cung cấp thông tin cụ thể về bản thân: CHỈ chào lại và hỏi tiếp để thu thập thông tin. TUYỆT ĐỐI KHÔNG nhắc tên nghề, KHÔNG đưa % độ phù hợp, đặt "career_conclusion": false và "updated_careers": [].
+- career_conclusion chỉ được đặt true khi người dùng đã cung cấp thông tin nghề nghiệp cụ thể (kỹ năng, sở thích, kinh nghiệm, mục tiêu) và có điểm nghề trong careerScores.
 - Nếu người dùng hỏi về nghề cụ thể: Mô tả chi tiết công việc, yêu cầu, cơ hội, lương, định hướng phát triển
 - Nếu người dùng hỏi ngược lại chatbot: Phân tích và tư vấn dựa trên thông tin đã có
-- Nếu người dùng cung cấp thêm thông tin: Cập nhật xác suất và điều chỉnh gợi ý
+- Nếu người dùng cung cấp thêm thông tin: Cập nhật độ phù hợp và điều chỉnh gợi ý
 - Nếu đủ thông tin: Đưa ra kết luận nghề nghiệp với danh sách top 5-7 nghề phù hợp nhất
 - suggested_questions phải CỤ THỂ theo ngữ cảnh hiện tại, KHÔNG dùng placeholder mặc định
 - KHÔNG trả về các gợi ý kiểu mẫu như: "Câu hỏi gợi ý 1", "<option 1>", "Có/Có thể/Không" khi không thật sự phù hợp
@@ -166,7 +187,7 @@ function isFollowUpCareerQuestion(message) {
 /**
  * Generate detailed career consultation reply for follow-up questions
  */
-async function generateCareerConsultationReply({ history, currentMessage, userType, profile, careerScores }) {
+async function generateCareerConsultationReply({ history, currentMessage, userType, profile, careerScores, language }) {
   if (!isEnabled()) {
     console.error('[LLM] Disabled - No GROQ_API_KEY');
     return null;
@@ -196,10 +217,13 @@ async function generateCareerConsultationReply({ history, currentMessage, userTy
     }
   ])).flat();
   
+  const historyTextsNewestFirst = [...(history || [])].reverse().map((h) => h?.a || '');
+  const replyLanguage = resolveReplyLanguage(language, [currentMessage || '', ...historyTextsNewestFirst]);
+
   const messages = [
     { role: 'system', content: CAREER_CONSULTATION_PROMPT },
     ...historyMessages,
-    { role: 'user', content: `${currentMessage || 'Xin chào'}\n\nThông tin bổ sung:\n- User type: ${safeUserType}\n- Career scores hiện tại:\n${careerScoresText || 'Chưa có dữ liệu'}\n\n(BẮT BUỘC: Trả lời bằng tiếng Việt và giữ định dạng JSON)` }
+    { role: 'user', content: `${currentMessage || 'Xin chào'}\n\nThông tin bổ sung:\n- User type: ${safeUserType}\n- Career scores hiện tại:\n${careerScoresText || 'Chưa có dữ liệu'}\n\n(${languageReplyInstruction(replyLanguage)} Giữ định dạng JSON.)` }
   ];
   
   const payload = {
@@ -284,7 +308,8 @@ Nguyên tắc:
 1) Dựa vào NGỮ CẢNH, không dựa từ khóa cứng.
 2) Nếu có pending_question và user trả lời đúng trọng tâm câu đó thì ưu tiên "answer" hoặc "both".
 3) Nếu user hỏi thêm trong khi vẫn trả lời pending_question, chọn "both".
-4) Trả về JSON DUY NHẤT:
+4) Nếu KHÔNG có pending_question và tin nhắn là phát biểu về bản thân người dùng (sở thích, kỹ năng, mục tiêu, mong muốn nghề nghiệp, kinh nghiệm) thì chọn "answer" vì người dùng đang cung cấp thông tin cho hệ thống, không phải đang hỏi AI.
+5) Trả về JSON DUY NHẤT:
 {
   "intent": "answer|question|both",
   "confidence": 0.0,
@@ -313,7 +338,7 @@ Nguyên tắc:
   const content = data?.choices?.[0]?.message?.content;
   if (!content) {
     return {
-      intent: 'question',
+      intent: userText.includes('?') ? 'question' : 'answer',
       confidence: 0.5,
       reason: 'no_llm_content'
     };
@@ -340,7 +365,7 @@ Nguyên tắc:
   const intentRaw = String(parsed?.intent || '').toLowerCase();
   const intent = (intentRaw === 'answer' || intentRaw === 'question' || intentRaw === 'both')
     ? intentRaw
-    : 'question';
+    : (userText.includes('?') ? 'question' : 'answer');
   const confidence = clamp(Number(parsed?.confidence || 0.5), 0, 1);
   const reason = normalizeReplyText(parsed?.reason || 'classified_by_llm');
 
@@ -413,18 +438,21 @@ function safeParseConsultationReply(content) {
   }
   
   if (!parsed) {
-    // Fallback: return the text as bot_reply
+    const extracted = extractSuggestedQuestionsFromText(text);
+    const cleaned = stripJsonArtifacts(text);
+    if (!cleaned) return null;
     return {
-      bot_reply: text,
-      suggested_questions: [],
+      bot_reply: cleaned,
+      suggested_questions: extracted,
       career_conclusion: false,
       updated_careers: []
     };
   }
-  
+
+  const rawBot = normalizeReplyText(parsed.bot_reply) || text;
   return {
-    bot_reply: normalizeReplyText(parsed.bot_reply) || text,
-    suggested_questions: normalizeSuggestedQuestions(parsed.suggested_questions),
+    bot_reply: stripJsonArtifacts(rawBot) || rawBot,
+    suggested_questions: mergeSuggestedQuestions(parsed.suggested_questions, extractSuggestedQuestionsFromText(rawBot)),
     career_conclusion: Boolean(parsed.career_conclusion),
     updated_careers: Array.isArray(parsed.updated_careers) ? parsed.updated_careers : []
   };
@@ -439,16 +467,30 @@ const GROQ_MODEL = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
 const GROQ_BASE_URL = process.env.GROQ_BASE_URL || 'https://api.groq.com/openai/v1';
 
 const LLM_CHAT_URL = `${GROQ_BASE_URL.replace(/\/$/, '')}/chat/completions`;
-const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS || 30000);
+const LLM_TIMEOUT_MS = Number(process.env.LLM_TIMEOUT_MS || 15000);
 
 const SYSTEM_PROMPT = `Bạn là AI tư vấn HƯỚNG NGHIỆP.
 Mục tiêu DUY NHẤT: thu thập thông tin cần thiết và tư vấn nghề nghiệp phù hợp theo nhóm người dùng (học sinh/sinh viên/người đi làm).
 Bạn phải chủ động đặt câu hỏi tiếp theo để hiểu người dùng.
+
+🔴 NGÔN NGỮ TRẢ LỜI:
+- Trả lời bằng đúng ngôn ngữ mà người dùng đang sử dụng trong tin nhắn gần nhất của họ (có thể là bất kỳ ngôn ngữ nào: tiếng Việt, tiếng Anh, tiếng Nhật, tiếng Hàn, tiếng Trung, tiếng Tây Ban Nha, tiếng Pháp, tiếng Đức...).
+- Giữ ngôn ngữ đó nhất quán trong suốt hội thoại; chỉ đổi ngôn ngữ khi người dùng đổi ngôn ngữ.
+- Tuyệt đối không ép trả lời bằng tiếng Việt nếu người dùng đang dùng ngôn ngữ khác.
+
+🔴 QUY TẮC CỐT LÕI - CHƯA CÓ THÔNG TIN THÌ KHÔNG ĐƯỢC ĐOÁN NGHỀ:
+- Nếu người dùng mới chỉ chào hỏi, hỏi vu vơ, hỏi về chatbot, cảm ơn, hoặc CHƯA cung cấp thông tin cụ thể về bản thân (sở thích, kỹ năng, môn học yêu thích, kinh nghiệm, mục tiêu nghề nghiệp) thì bot_reply CHỈ được chào lại ngắn gọn và đặt 1 câu hỏi đầu tiên để thu thập thông tin.
+- TUYỆT ĐỐI KHÔNG nhắc tên bất kỳ nghề nghiệp nào, KHÔNG đưa ra % độ phù hợp, KHÔNG liệt kê/kết luận nghề nghiệp khi chưa có thông tin nghề nghiệp thực sự từ người dùng.
+- Chỉ khi người dùng đã chia sẻ thông tin cụ thể về bản thân mới được nhắc tới nghề nghiệp và mức độ phù hợp.
 KHÔNG làm các việc ngoài hướng nghiệp (không giải toán, không viết code, không tư vấn ngoài lề). Nếu người dùng hỏi ngoài phạm vi, hãy lịch sự kéo về mục tiêu hướng nghiệp.
 PHONG CÁCH: Ngắn gọn, súc tích, đi thẳng vào vấn đề.
 
 QUY TẮC GỢI Ý:
 - suggested_questions phải được tạo theo đúng nội dung hội thoại hiện tại
+- PHÂN BIỆT RÕ 2 LOẠI GỢI Ý:
+  + Khi bot vừa đặt câu hỏi cho người dùng: suggested_questions là CÂU TRẢ LỜI gợi ý ngắn người dùng có thể gửi (dạng trả lời, tối đa 6 từ). Ví dụ bot hỏi "Bạn có thích làm việc với số liệu không?" -> ["Có, tôi thích", "Không, tôi không thích"].
+  + Khi gợi ý để người dùng HỎI ngược lại AI: suggested_questions phải là câu hỏi người dùng hỏi AI để xin tư vấn, ví dụ "Nghề này cần học kỹ năng gì?", "Làm sao để theo nghề này?", "Tôi có hợp với nghề giáo viên không?".
+- TUYỆT ĐỐI KHÔNG tạo các câu phỏng vấn ngược lại người dùng làm suggested_questions, ví dụ: "Bạn giỏi môn gì?", "Bạn đang học ngành gì?", "Bạn thích làm việc với con người hay số liệu?" — đó là câu hỏi chatbot phải tự hỏi trong bot_reply, không phải câu người dùng gửi lại.
 - KHÔNG dùng text mẫu/placeholder như "Câu hỏi gợi ý 1", "Câu hỏi gợi ý 2", "<option 1>"
 
 BẮT BUỘC: Bạn phải luôn trả lời bằng định dạng JSON sau:
@@ -461,7 +503,7 @@ function countReplacementChars(value) {
   return (String(value || '').match(/\uFFFD/g) || []).length;
 }
 
-async function generateCareerQuestion({ userType, profile, memoryAnswers, intent }) {
+async function generateCareerQuestion({ userType, profile, memoryAnswers, intent, language }) {
   if (!isEnabled()) {
     return null;
   }
@@ -471,6 +513,7 @@ async function generateCareerQuestion({ userType, profile, memoryAnswers, intent
   const memoryText = Array.isArray(memoryAnswers)
     ? memoryAnswers.slice(-8).map((a) => ({ q: a?.question || a?.q, a: a?.answer || a?.a })).filter((x) => x.q || x.a)
     : [];
+  const replyLanguage = resolveReplyLanguage(language, [...(memoryAnswers || [])].reverse().map((a) => a?.answer || a?.a || ''));
 
   console.log('[LLM DEBUG] generateCareerQuestion - userType:', safeUserType);
   console.log('[LLM DEBUG] generateCareerQuestion - profile:', profileText);
@@ -583,14 +626,24 @@ NHÓM PROFESSIONAL (Người đi làm / Chuyển nghề):
 BẮT BUỘC: trả về JSON đúng cấu trúc:
 {
   "bot_reply": "<câu hỏi tiếp theo>",
-  "suggested_questions": ["<option 1>", "<option 2>"]
+  "suggested_questions": ["<option 1>", "<option 2>"],
+  "follow_up_questions": ["<câu hỏi user có thể hỏi ngược AI 1>", "<câu hỏi user có thể hỏi ngược AI 2>"]
 }
 Nếu câu hỏi dạng tự do thì suggested_questions = [].
 
 RÀNG BUỘC CHO suggested_questions:
-- Phải là gợi ý trả lời CỤ THỂ cho đúng câu hỏi vừa tạo
+- Phải là gợi ý TRẢ LỜI CỤ THỂ cho đúng câu hỏi vừa tạo (ngắn gọn, tối đa 6 từ, viết theo cách người dùng trả lời, ví dụ ["Có", "Không"] hoặc ["Toán và Tin học", "Văn học"])
+- TUYỆT ĐỐI không đặt câu hỏi phỏng vấn mới vào suggested_questions — câu hỏi tiếp theo chỉ nằm trong bot_reply
 - KHÔNG được dùng placeholder: "Câu hỏi gợi ý 1", "Câu hỏi gợi ý 2", "<option 1>", "<option 2>"
-- Tránh bộ mặc định chung chung "Có", "Có thể", "Không" nếu không thật sự cần thiết`;
+- Tránh bộ mặc định chung chung "Có", "Có thể", "Không" nếu không thật sự cần thiết
+
+RÀNG BUỘC CHO follow_up_questions (2 câu):
+- Là câu người dùng có thể HỎI NGƯỢC AI để xin tư vấn thêm về chủ đề đang trao đổi (ví dụ "Nghề này cần học kỹ năng gì?", "Làm sao để theo nghề này?", "Tôi có hợp với nghề này không?")
+- TUYỆT ĐỐI không phải câu phỏng vấn người dùng (không hỏi lại user kiểu "Bạn giỏi môn gì?", "Bạn đang học ngành gì?")
+- Không lặp lại câu hỏi chính trong bot_reply; viết ngắn gọn như cách người dùng sẽ gõ
+- follow_up_questions phải cùng ngôn ngữ với bot_reply
+
+🔴 NGÔN NGỮ BẮT BUỘC (áp dụng cho cả câu hỏi lẫn suggested_questions, ghi đè mọi ví dụ tiếng Việt ở trên): ${languageReplyInstruction(replyLanguage)}`;
 
   const userContent = `userType: ${safeUserType}
 profile: ${profileText}
@@ -613,7 +666,9 @@ intent: ${JSON.stringify(intent || {})}
    - TUYỆT ĐỐI KHÔNG hỏi về: kinh nghiệm làm việc dài hạn, quản lý nhân sự, KPI công ty
    - CHỈ hỏi về: ngành học, dự án, thực tập, kỹ năng đang phát triển
 
-Hãy tạo câu hỏi tiếp theo bằng tiếng Việt, xưng hô lịch sự, ngắn gọn.`;
+Hãy tạo câu hỏi tiếp theo, xưng hô lịch sự, ngắn gọn.
+
+🔴 ${languageReplyInstruction(replyLanguage)}`;
 
   const payload = {
     model: GROQ_MODEL,
@@ -635,6 +690,7 @@ Hãy tạo câu hỏi tiếp theo bằng tiếng Việt, xưng hô lịch sự, 
   // safeParseChatReply expects {bot_reply, suggested_questions}
   const question = normalizeReplyText(parsed.bot_reply);
   const options = normalizeSuggestedQuestions(parsed.suggested_questions);
+  const followUps = normalizeSuggestedQuestions(parsed.follow_up_questions);
   if (!question) return null;
 
   // ============================================================================
@@ -647,16 +703,18 @@ Hãy tạo câu hỏi tiếp theo bằng tiếng Việt, xưng hô lịch sự, 
       profileText,
       memoryText,
       intent,
-      invalidQuestion: question
+      invalidQuestion: question,
+      language: replyLanguage
     });
     return repaired;
   }
 
   // Also validate suggested questions - filter out inappropriate ones
   const validOptions = options.filter(opt => validateQuestion(safeUserType, opt));
+  const validFollowUps = followUps.filter(opt => validateQuestion(safeUserType, opt));
   console.log(`[VALIDATION] Filtered suggested questions: ${options.length} -> ${validOptions.length}`);
 
-  return { question, options: validOptions };
+  return { question, options: validOptions, followUps: validFollowUps };
 }
 
 function fixCommonMojibake(value) {
@@ -720,6 +778,92 @@ function normalizeSuggestedQuestions(value) {
     })
     .filter(Boolean)
     .slice(0, 5);
+}
+
+function decodeJsonStringToken(token) {
+  try {
+    return normalizeReplyText(JSON.parse(`"${token}"`));
+  } catch {
+    return normalizeReplyText(String(token || '').replace(/\\"/g, '"').replace(/\\n/g, '\n'));
+  }
+}
+
+function extractStringArrayAfterKey(text, key) {
+  const source = String(text || '');
+  const keyPattern = new RegExp(`"${key}"\\s*:\\s*\\[`);
+  const match = keyPattern.exec(source);
+  if (!match) return [];
+  const start = match.index + match[0].length;
+  const rest = source.slice(start, start + 5000);
+  const closeIndex = rest.indexOf(']');
+  const segment = closeIndex >= 0 ? rest.slice(0, closeIndex) : rest;
+  const items = [];
+  const tokenPattern = /"((?:\\.|[^"\\])*)"/g;
+  let tokenMatch;
+  while ((tokenMatch = tokenPattern.exec(segment)) !== null) {
+    const decoded = decodeJsonStringToken(tokenMatch[1]);
+    if (decoded) items.push(decoded);
+  }
+  return items;
+}
+
+function extractSuggestedQuestionsFromText(text) {
+  const merged = [
+    ...extractStringArrayAfterKey(text, 'suggested_questions'),
+    ...extractStringArrayAfterKey(text, 'options')
+  ];
+  return normalizeSuggestedQuestions(Array.from(new Set(merged)));
+}
+
+function mergeSuggestedQuestions(...lists) {
+  const merged = [];
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) merged.push(item);
+  }
+  return normalizeSuggestedQuestions(Array.from(new Set(merged.map((item) => String(item || '').trim()).filter(Boolean))));
+}
+
+function stripJsonArtifacts(text) {
+  let out = String(text || '').replace(/\uFEFF/g, '').trim();
+  if (!out) return '';
+
+  // If the whole reply is a raw JSON object string, keep only bot_reply content.
+  const botKey = out.match(/"bot_reply"\s*:\s*"/);
+  if (botKey && botKey.index <= 5) {
+    const tokenStart = botKey.index + botKey[0].length;
+    const rest = out.slice(tokenStart);
+    const tokenMatch = rest.match(/^((?:\\.|[^"\\])*)/);
+    if (tokenMatch) {
+      out = decodeJsonStringToken(tokenMatch[1]);
+    }
+  }
+
+  out = out
+    .replace(/```(?:json)?/gi, '')
+    .replace(/"(?:suggested_questions|options)"\s*:\s*\[[\s\S]*?(?:\](?=\s*[,}])|$)/g, '')
+    .replace(/"(?:career_conclusion|updated_careers)"\s*:\s*(?:true|false|\[[\s\S]*?\](?=\s*[,}])|\{[\s\S]*?\}(?=\s*[,}]))/g, '');
+
+  const lines = out.split(/\r?\n/).filter((line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return false;
+    if (/^[{}\[\],]+$/.test(trimmed)) return false;
+    if (/^"(?:bot_reply|suggested_questions|options|career_conclusion|updated_careers)"\s*:/.test(trimmed)) return false;
+    return true;
+  });
+
+  out = lines.join('\n')
+    .replace(/^\{\s*/, '')
+    .replace(/\s*[\}\]]\s*,?\s*$/, '')
+    .replace(/"\s*,\s*$/, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  return normalizeReplyText(out);
+}
+
+function cleanBotReplyText(text) {
+  return stripJsonArtifacts(text);
 }
 
 function normalizeCareerKey(value) {
@@ -1071,6 +1215,9 @@ function postProcessRecommendations(rawRecommendations, context) {
   if (!Array.isArray(rawRecommendations) || rawRecommendations.length === 0) return [];
 
   const evidence = buildRecommendationEvidence(context || {});
+  const evidenceFlags = ['teaching', 'biology', 'business', 'sales', 'realEstate', 'administration', 'publicService', 'ecommerce', 'hr', 'customerService', 'banking', 'insurance', 'manufacturing', 'environment', 'security', 'marketing', 'finance', 'media', 'tech', 'engineering'];
+  // Chưa có bất kỳ tín hiệu nghề nghiệp cụ thể nào thì không được trả về khuyến nghị nghề.
+  if (!evidenceFlags.some((flag) => evidence[flag])) return [];
   const dedup = new Map();
 
   for (const rec of rawRecommendations) {
@@ -1133,7 +1280,7 @@ function isEnabled() {
   return Boolean(GROQ_API_KEY);
 }
 
-async function generateAgentChatReply({ history, currentMessage }) {
+async function generateAgentChatReply({ history, currentMessage, language }) {
   if (!isEnabled()) {
     console.error('[LLM] Disabled - No HF_TOKEN');
     return null;
@@ -1145,10 +1292,13 @@ async function generateAgentChatReply({ history, currentMessage }) {
     { role: 'user', content: h.a }
   ])).flat();
 
+  const historyTextsNewestFirst = [...(history || [])].reverse().map((h) => h?.a || '');
+  const replyLanguage = resolveReplyLanguage(language, [currentMessage || '', ...historyTextsNewestFirst]);
+
   const messages = [
     { role: 'system', content: SYSTEM_PROMPT },
     ...historyMessages,
-    { role: 'user', content: `${currentMessage || 'Xin chào'}\n(BẮT BUỘC: Trả lời bằng tiếng Việt và giữ định dạng JSON)` }
+    { role: 'user', content: `${currentMessage || 'Xin chào'}\n(${languageReplyInstruction(replyLanguage)} Giữ định dạng JSON.)` }
   ];
 
   const payload = {
@@ -1287,16 +1437,20 @@ function safeParseChatReply(content) {
 
     // Nếu model trả về chuỗi template mặc định, bỏ qua đối tượng này
     if (bot.toLowerCase().includes('nội dung phản hồi')) continue;
+    const cleanedBot = stripJsonArtifacts(bot) || bot;
     return {
-      bot_reply: bot,
-      suggested_questions: normalizeSuggestedQuestions(obj.suggested_questions)
+      bot_reply: cleanedBot,
+      suggested_questions: mergeSuggestedQuestions(obj.suggested_questions, extractSuggestedQuestionsFromText(bot)),
+      follow_up_questions: normalizeSuggestedQuestions(obj.follow_up_questions)
     };
   }
 
-  // Fallback: dùng raw text như phản hồi để tránh null
-  const normalizedText = normalizeReplyText(text);
-  if (normalizedText && !normalizedText.toLowerCase().includes('nội dung phản hồi')) {
-    return { bot_reply: normalizedText, suggested_questions: [] };
+  // Fallback: extract any embedded suggested_questions and strip JSON
+  // artifacts instead of leaking the raw JSON fragment into bot_reply.
+  const extractedFallback = extractSuggestedQuestionsFromText(text);
+  const cleanedFallback = stripJsonArtifacts(text);
+  if (cleanedFallback && !cleanedFallback.toLowerCase().includes('nội dung phản hồi')) {
+    return { bot_reply: cleanedFallback, suggested_questions: extractedFallback };
   }
 
   return null;
@@ -1306,7 +1460,7 @@ function safeParseChatReply(content) {
  * Generate career recommendations with scores (0-100) based on user answers
  * This is the main function for AI-powered career counseling
  */
-async function generateCareerRecommendations({ userType, profile, memoryAnswers }) {
+async function generateCareerRecommendations({ userType, profile, memoryAnswers, language }) {
   if (!isEnabled()) {
     return null;
   }
@@ -1323,6 +1477,7 @@ async function generateCareerRecommendations({ userType, profile, memoryAnswers 
 Nhiệm vụ: Phân tích thông tin người dùng và đưa ra gợi ý nghề nghiệp phù hợp nhất.
 
 YÊU CẦU:
+0. Nếu người dùng chưa cung cấp thông tin nghề nghiệp cụ thể nào (chỉ chào hỏi, chưa biết mình thích gì, thông tin mơ hồ không liên quan nghề nghiệp) thì TRẢ VỀ recommendations rỗng []. TUYỆT ĐỐI không đoán nghề khi chưa có bằng chứng.
 1. Phân tích kỹ lưỡng tất cả câu trả lời của người dùng
 2. Tính toán độ phù hợp của từng nghề nghiệp trên thang điểm 0-100
 3. Chỉ chọn ra 6-10 nghề phù hợp nhất (không dưới 6, không quá 10)
@@ -1357,11 +1512,13 @@ NGUYÊN TẮC CÔNG BẰNG:
 
 9. Ưu tiên sử dụng tên nghề từ danh mục nghề được cung cấp trong user message; không tự tạo tên nghề ngoài danh mục.
 
+${languageReplyInstruction(resolveReplyLanguage(language, [...(memoryAnswers || [])].reverse().map((a) => a?.answer || a?.a || '')))}
+
 BẮT BUỘC: Trả về JSON đúng cấu trúc:
 {
   "recommendations": [
     {
-      "career_name": "Tên nghề nghiệp (tiếng Việt)",
+      "career_name": "Tên nghề nghiệp (bằng ngôn ngữ của người dùng)",
       "match_score": 85,
       "reasons": ["Lý do 1", "Lý do 2", "Lý do 3"]
     }
@@ -1520,5 +1677,7 @@ module.exports = {
   isFollowUpToQuestion,
   // New functions for career consultation mode
   generateCareerConsultationReply,
-  isFollowUpCareerQuestion
+  isFollowUpCareerQuestion,
+  cleanBotReplyText,
+  extractSuggestedQuestionsFromText
 };

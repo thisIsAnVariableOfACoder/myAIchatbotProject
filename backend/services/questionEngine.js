@@ -100,12 +100,6 @@ function getConversationState(conversationId, userType = 'high_school') {
 function getNextQuestion(conversationId, userType) {
   const state = getConversationState(conversationId, userType);
 
-  // Initial mode: ask a small set of broad questions (tối ưu thời gian)
-  // Giảm từ ~25 câu xuống 10 câu đầu tiên để rút ngắn hội thoại
-  if (state.answers.length >= 14) {
-    return null; // Done with initial questions
-  }
-
   const effectiveUserType = state.userType || userType || 'high_school';
   const coreList = CORE_QUESTIONS[effectiveUserType] || CORE_QUESTIONS.high_school;
   const remainingCore = coreList.filter((q) => !state.askedQuestions.has(q.id));
@@ -240,13 +234,21 @@ function recordAnswer(conversationId, questionId, answer, aiQuestionText = null)
   }
 
   // Normalize answer
-  const normalizedAnswer = normalizeAnswer(answer);
+  const rawText = String(answer || '').trim();
+  const structured = normalizeAnswer(rawText);
+
+  // Lưu câu trả lời gốc dạng văn bản thuần để matcher + LLM đọc đúng ý người dùng.
+  // Chỉ giữ mapping yes/no/maybe cho câu trả lời ngắn đúng nghĩa; bản cấu trúc giữ riêng ở structuredAnswer.
+  const isExactShort = structured === 'yes' || structured === 'no' || structured === 'maybe';
+  const storedAnswer = isExactShort ? structured : rawText;
 
   // Store answer
   const answerRecord = {
     questionId,
     question: questionText,
-    answer: normalizedAnswer,
+    answer: storedAnswer,
+    structuredAnswer: structured,
+    rawAnswer: rawText,
     timestamp: Date.now()
   };
 
@@ -375,11 +377,11 @@ function calculateCareerScoresFromAnswers(answers) {
     if (!question) continue;
 
     // Parse structured answer if available
-    let intent = answerRecord.answer;
+    let intent = answerRecord.structuredAnswer || answerRecord.answer;
     let keywords = [];
-    
+
     try {
-      const parsed = JSON.parse(answerRecord.answer);
+      const parsed = JSON.parse(intent);
       if (parsed.intent) {
         intent = parsed.intent;
         keywords = parsed.keywords || [];

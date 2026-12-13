@@ -1,104 +1,94 @@
-const { createDatabaseAdapter } = require('./dbAdapter');
+const { COLLECTIONS, getDb, escapeRegExp, asArray } = require('./dbAdapter');
 
-let catalogDb = null;
+let schemaReadyPromise = null;
 
 async function getCatalogDb() {
-  if (catalogDb) return catalogDb;
-  catalogDb = await createDatabaseAdapter();
-  return catalogDb;
+  return getDb();
 }
 
-async function initCatalogSchema() {
-  const db = await getCatalogDb();
-  const schema = `
-    CREATE TABLE IF NOT EXISTS jobs (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      title TEXT NOT NULL,
-      category TEXT,
-      tags TEXT,
-      image_url TEXT,
-      source TEXT,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    );
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_title ON jobs(title);
-    CREATE INDEX IF NOT EXISTS idx_jobs_category ON jobs(category);
-  `;
-  return new Promise((resolve, reject) => {
-    db.exec(schema, (err) => (err ? reject(err) : resolve()));
-  });
-}
-
-function listJobs({ q, category, tag, limit = 24, offset = 0 }) {
-  return getCatalogDb().then((db) => {
-    const where = [];
-    const params = [];
-
-    if (q) {
-      const normalized = normalizeQuery(q);
-      const tokens = normalized.split(/\s+/).filter(Boolean);
-      const terms = Array.from(new Set([normalized, ...tokens])).filter(Boolean);
-      if (terms.length > 0) {
-        const clauses = terms.map(() => 'title LIKE ?').join(' OR ');
-        where.push(`(${clauses})`);
-        for (const term of terms) {
-          params.push(`%${term}%`);
-        }
-      }
-    }
-    if (category) {
-      where.push('category = ?');
-      params.push(category);
-    }
-    if (tag) {
-      where.push('tags LIKE ?');
-      params.push(`%${tag}%`);
-    }
-
-    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
-    const query = `
-      SELECT id, title, category, tags, image_url
-      FROM jobs
-      ${whereSql}
-      ORDER BY title ASC
-      LIMIT ? OFFSET ?
-    `;
-    const countQuery = `SELECT COUNT(*) as total FROM jobs ${whereSql}`;
-    const safeLimit = Math.min(100, Math.max(1, Number(limit) || 24));
-    const safeOffset = Math.max(0, Number(offset) || 0);
-
-    return new Promise((resolve, reject) => {
-      db.get(countQuery, params, (countErr, countRow) => {
-        if (countErr) return reject(countErr);
-        db.all(query, [...params, safeLimit, safeOffset], (err, rows) => {
-          if (err) return reject(err);
-          resolve({ total: countRow?.total || 0, rows: rows || [] });
-        });
-      });
+async function initCatalogSchema(passedDb) {
+  const db = passedDb && typeof passedDb.collection === 'function' ? passedDb : await getDb();
+  if (!schemaReadyPromise) {
+    schemaReadyPromise = (async () => {
+      const jobs = db.collection(COLLECTIONS.jobs);
+      await jobs.createIndex({ title: 1 }, { unique: true, name: 'idx_jobs_title' });
+      await jobs.createIndex({ category: 1 }, { name: 'idx_jobs_category' });
+    })().catch((error) => {
+      schemaReadyPromise = null;
+      throw error;
     });
-  });
+  }
+  return schemaReadyPromise;
 }
 
-function listJobsFuzzy({ q, limit = 24, offset = 0 }) {
-  return getCatalogDb().then((db) => {
-    const query = normalizeQuery(q);
-    if (!query) return { total: 0, rows: [] };
-    const safeLimit = Math.min(100, Math.max(1, Number(limit) || 24));
-    const safeOffset = Math.max(0, Number(offset) || 0);
+function serializeJob(doc) {
+  if (!doc) return doc;
+  return {
+    id: String(doc._id),
+    _id: String(doc._id),
+    title: doc.title,
+    category: doc.category,
+    tags: JSON.stringify(asArray(doc.tags)),
+    image_url: doc.image_url,
+    source: doc.source,
+    created_at: doc.created_at ? new Date(doc.created_at).toISOString() : undefined
+  };
+}
 
-    return new Promise((resolve, reject) => {
-      db.all('SELECT id, title, category, tags, image_url FROM jobs LIMIT 3000', (err, rows) => {
-        if (err) return reject(err);
-        const scored = (rows || []).map((row) => {
-          const score = fuzzyScore(query, normalizeQuery(row.title));
-          return { ...row, _score: score };
-        }).filter((r) => r._score >= 0.45);
-        scored.sort((a, b) => b._score - a._score);
-        const total = scored.length;
-        const slice = scored.slice(safeOffset, safeOffset + safeLimit);
-        resolve({ total, rows: slice });
-      });
-    });
-  });
+function buildJobsFilter({ q, category, tag }) {
+  const filter = {};
+  if (q) {
+    const normalized = normalizeQuery(q);
+    const tokens = normalized.split(/\s+/).filter(Boolean);
+    const terms = Array.from(new Set([normalized, ...tokens])).filter(Boolean);
+    if (terms.length > 0) {
+      filter.title = { $in: terms.map((term) => new RegExp(escapeRegExp(term), 'i')) };
+    }
+  }
+  if (category) {
+    filter.category = category;
+  }
+  if (tag) {
+    filter.tags = new RegExp(escapeRegExp(String(tag)), 'i');
+  }
+  return filter;
+}
+
+async function listJobs({ q, category, tag, limit = 24, offset = 0 } = {}) {
+  await initCatalogSchema();
+  const db = await getDb();
+  const filter = buildJobsFilter({ q, category, tag });
+  const safeLimit = Math.min(200, Math.max(1, Number(limit) || 24));
+  const safeOffset = Math.max(0, Number(offset) || 0);
+
+  const collection = db.collection(COLLECTIONS.jobs);
+  const [total, rows] = await Promise.all([
+    collection.countDocuments(filter),
+    collection.find(filter).sort({ title: 1 }).skip(safeOffset).limit(safeLimit).toArray()
+  ]);
+
+  return { total, rows: rows.map(serializeJob) };
+}
+
+async function listJobsFuzzy({ q, limit = 24, offset = 0 } = {}) {
+  await initCatalogSchema();
+  const query = normalizeQuery(q);
+  if (!query) return { total: 0, rows: [] };
+  const safeLimit = Math.min(100, Math.max(1, Number(limit) || 24));
+  const safeOffset = Math.max(0, Number(offset) || 0);
+
+  const db = await getDb();
+  const docs = await db.collection(COLLECTIONS.jobs).find({}).limit(3000).toArray();
+  const scored = docs.map(serializeJob);
+  const filtered = scored
+    .map((row) => ({ ...row, _score: fuzzyScore(query, normalizeQuery(row.title)) }))
+    .filter((r) => r._score >= 0.45);
+  filtered.sort((a, b) => b._score - a._score);
+
+  return {
+    total: filtered.length,
+    rows: filtered.slice(safeOffset, safeOffset + safeLimit)
+  };
 }
 
 function normalizeQuery(value) {
@@ -131,71 +121,41 @@ function levenshtein(a, b) {
       dp[i][j] = Math.min(
         dp[i - 1][j] + 1,
         dp[i][j - 1] + 1,
-        dp[i - 1][j - 1] + cost
+        dp[i][j - 1] + cost
       );
     }
   }
   return dp[m][n];
 }
 
-function listFilters() {
-  return getCatalogDb().then((db) => new Promise((resolve, reject) => {
-    db.get('SELECT COUNT(*) as total FROM jobs', (err, row) => {
-      if (err) return reject(err);
-      const total = row?.total || 0;
-      if (total > 0) {
-        db.all('SELECT DISTINCT category FROM jobs WHERE category IS NOT NULL AND category != "" ORDER BY category', (err2, rows) => {
-          if (err2) return reject(err2);
-          db.all('SELECT tags FROM jobs WHERE tags IS NOT NULL AND tags != "" LIMIT 3000', (err3, tagRows) => {
-            if (err3) return reject(err3);
-            const tags = new Set();
-            for (const r of tagRows || []) {
-              try {
-                const arr = JSON.parse(r.tags);
-                if (Array.isArray(arr)) {
-                  for (const t of arr) tags.add(String(t));
-                }
-              } catch {
-                // ignore
-              }
-            }
-            resolve({
-              categories: (rows || []).map((r) => r.category).filter(Boolean),
-              tags: Array.from(tags).filter(Boolean).sort()
-            });
-          });
-        });
-        return;
-      }
+async function listFilters() {
+  await initCatalogSchema();
+  const db = await getDb();
+  const jobs = db.collection(COLLECTIONS.jobs);
+  const total = await jobs.countDocuments();
 
-      if (global.db) {
-        global.db.all('SELECT DISTINCT category FROM careers WHERE category IS NOT NULL AND category != "" ORDER BY category', (err4, rows) => {
-          if (err4) return reject(err4);
-          global.db.all('SELECT required_skills FROM careers WHERE required_skills IS NOT NULL LIMIT 2000', (err5, skillRows) => {
-            if (err5) return reject(err5);
-            const tags = new Set();
-            for (const r of skillRows || []) {
-              try {
-                const arr = JSON.parse(r.required_skills);
-                if (Array.isArray(arr)) {
-                  for (const t of arr) tags.add(String(t));
-                }
-              } catch {
-                // ignore
-              }
-            }
-            resolve({
-              categories: (rows || []).map((r) => r.category).filter(Boolean),
-              tags: Array.from(tags).filter(Boolean).sort()
-            });
-          });
-        });
-        return;
-      }
+  if (total > 0) {
+    const categories = (await jobs.distinct('category')).filter(Boolean).sort();
+    const tagDocs = await jobs.find({ tags: { $exists: true, $ne: [] } }).limit(3000).toArray();
+    const tags = new Set();
+    for (const doc of tagDocs) {
+      for (const tag of asArray(doc.tags)) tags.add(String(tag));
+    }
+    return { categories, tags: Array.from(tags).filter(Boolean).sort() };
+  }
 
-      resolve({ categories: [], tags: [] });
-    });
-  }));
+  if (global.db && typeof global.db.collection === 'function') {
+    const careers = global.db.collection(COLLECTIONS.careers);
+    const categories = (await careers.distinct('category')).filter(Boolean).sort();
+    const skillDocs = await careers.find({ required_skills: { $exists: true, $ne: [] } }).limit(2000).toArray();
+    const tags = new Set();
+    for (const doc of skillDocs) {
+      for (const tag of asArray(doc.required_skills)) tags.add(String(tag));
+    }
+    return { categories, tags: Array.from(tags).filter(Boolean).sort() };
+  }
+
+  return { categories: [], tags: [] };
 }
 
-module.exports = { getCatalogDb, initCatalogSchema, listJobs, listJobsFuzzy, listFilters };
+module.exports = { getCatalogDb, initCatalogSchema, listJobs, listJobsFuzzy, listFilters, serializeJob };

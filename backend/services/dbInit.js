@@ -1,8 +1,8 @@
-const fs = require('fs');
-const path = require('path');
 const bcrypt = require('bcrypt');
+const { ObjectId } = require('mongodb');
 const { buildCareerRecords } = require('../data/careerLibrary');
 const { ADMIN_EMAIL, ADMIN_PASSWORD } = require('../config');
+const { COLLECTIONS, getDb, toObjectId } = require('./dbAdapter');
 
 const CATEGORY_ICON_MAP = {
   Technology: '/career-icons/tech.svg',
@@ -44,34 +44,8 @@ const CATEGORY_ICON_MAP = {
   InternationalBusiness: '/career-icons/business.svg'
 };
 
-const JOBS_SCHEMA_SQL = `
-  CREATE TABLE IF NOT EXISTS jobs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    title TEXT NOT NULL,
-    category TEXT,
-    tags TEXT,
-    image_url TEXT,
-    source TEXT,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-  );
-  CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_title ON jobs(title);
-  CREATE INDEX IF NOT EXISTS idx_jobs_category ON jobs(category);
-`;
-
 function getIconForCategory(category) {
   return CATEGORY_ICON_MAP[String(category || '').trim()] || '/career-icons/default.svg';
-}
-
-function execSql(db, sql) {
-  return new Promise((resolve, reject) => {
-    db.exec(sql, (err) => (err ? reject(err) : resolve()));
-  });
-}
-
-function runSql(db, sql, params = []) {
-  return new Promise((resolve, reject) => {
-    db.run(sql, params, (err) => (err ? reject(err) : resolve()));
-  });
 }
 
 function clampBatchSize(value, fallback = 500) {
@@ -80,173 +54,171 @@ function clampBatchSize(value, fallback = 500) {
   return Math.max(50, Math.min(2000, Math.floor(n)));
 }
 
-async function upsertInBatches({ db, rows, query, mapParams, batchSize, onProgress, tableName }) {
-  const expected = rows.length;
-  if (!expected) return;
+async function ensureIndexes(db) {
+  const users = db.collection(COLLECTIONS.users);
+  await users.createIndex({ email: 1 }, { unique: true, name: 'idx_users_email' });
+  await users.createIndex(
+    { username: 1 },
+    { unique: true, sparse: true, name: 'idx_users_username' }
+  );
 
-  for (let index = 0; index < expected; index += batchSize) {
+  await db.collection(COLLECTIONS.profiles).createIndex({ user_id: 1 }, { unique: true, name: 'idx_profiles_user' });
+  await db.collection(COLLECTIONS.chatMessages).createIndex({ conversation_id: 1 }, { name: 'idx_messages_conv' });
+  await db.collection(COLLECTIONS.chatMessages).createIndex({ user_id: 1 }, { name: 'idx_messages_user' });
+  await db.collection(COLLECTIONS.chatMessages).createIndex({ conversation_id: 1, user_id: 1, created_at: 1 }, { name: 'idx_messages_conv_user_created' });
+  await db.collection(COLLECTIONS.conversations).createIndex({ user_id: 1 }, { name: 'idx_conversations_user' });
+  await db.collection(COLLECTIONS.conversations).createIndex({ conversation_id: 1 }, { unique: true, name: 'idx_conversations_conv' });
+  await db.collection(COLLECTIONS.conversationState).createIndex({ conversation_id: 1 }, { unique: true, name: 'idx_conversation_state_conv' });
+  await db.collection(COLLECTIONS.conversationState).createIndex({ user_id: 1 }, { name: 'idx_conversation_state_user' });
+  await db.collection(COLLECTIONS.scenarioNodes).createIndex({ scenario_id: 1 }, { name: 'idx_nodes_scenario' });
+  await db.collection(COLLECTIONS.careers).createIndex({ name: 1 }, { unique: true, name: 'idx_careers_name' });
+  await db.collection(COLLECTIONS.careers).createIndex({ category: 1 }, { name: 'idx_careers_category' });
+  await db.collection(COLLECTIONS.careers).createIndex({ mention_frequency: -1 }, { name: 'idx_careers_frequency' });
+  await db.collection(COLLECTIONS.jobs).createIndex({ title: 1 }, { unique: true, name: 'idx_jobs_title' });
+  await db.collection(COLLECTIONS.jobs).createIndex({ category: 1 }, { name: 'idx_jobs_category' });
+  await db.collection(COLLECTIONS.recommendations).createIndex({ conversation_id: 1 }, { name: 'idx_recommendations_conv' });
+  await db.collection(COLLECTIONS.recommendations).createIndex({ user_id: 1 }, { name: 'idx_recommendations_user' });
+  await db.collection(COLLECTIONS.recommendations).createIndex(
+    { conversation_id: 1, career_name: 1 },
+    { unique: true, name: 'idx_recommendations_conv_career' }
+  ).catch((err) => {
+    console.warn('⚠️ Không tạo được unique index recommendations (có thể còn bản ghi trùng của dữ liệu cũ):', err.message);
+  });
+  await db.collection(COLLECTIONS.analytics).createIndex({ user_id: 1 }, { name: 'idx_analytics_user' });
+}
+
+async function bulkUpsert({ db, collectionName, rows, buildUpdate, batchSize, onProgress, tableName }) {
+  if (!rows.length) return;
+  const collection = db.collection(collectionName);
+  for (let index = 0; index < rows.length; index += batchSize) {
     const batch = rows.slice(index, index + batchSize);
-    await execSql(db, 'BEGIN TRANSACTION');
-    try {
-      for (const row of batch) {
-        await runSql(db, query, mapParams(row));
-      }
-      await execSql(db, 'COMMIT');
-    } catch (error) {
-      await execSql(db, 'ROLLBACK').catch(() => {});
-      throw error;
+    const ops = batch.map((row) => buildUpdate(row)).filter(Boolean);
+    if (ops.length) {
+      await collection.bulkWrite(ops, { ordered: false });
     }
-
     if (typeof onProgress === 'function') {
       onProgress({
         table: tableName,
-        processed: Math.min(expected, index + batch.length),
-        expected
+        processed: Math.min(rows.length, index + batch.length),
+        expected: rows.length
       });
     }
   }
 }
 
-async function ensureJobsTable(db) {
-  await execSql(db, JOBS_SCHEMA_SQL);
+async function resolveDb(passedDb) {
+  if (passedDb && typeof passedDb.collection === 'function') return passedDb;
+  return getDb();
 }
 
-function getCount(db, table) {
-  return new Promise((resolve, reject) => {
-    db.get(`SELECT COUNT(*) as count FROM ${table}`, (err, row) => {
-      if (err) reject(err);
-      else resolve(row?.count || 0);
-    });
-  });
-}
-
-async function initDbIfNeeded(db) {
-  const schemaPath = path.join(__dirname, '..', 'database', 'schema.sql');
-  const seedPath = path.join(__dirname, '..', 'database', 'seed.sql');
-
-  if (!fs.existsSync(schemaPath)) {
-    throw new Error(`Missing schema file: ${schemaPath}`);
-  }
-  if (!fs.existsSync(seedPath)) {
-    throw new Error(`Missing seed file: ${seedPath}`);
-  }
-
-  const schemaSql = fs.readFileSync(schemaPath, 'utf8');
-  const seedSql = fs.readFileSync(seedPath, 'utf8');
-
-  await execSql(db, schemaSql);
-  
-  // Run migrations after schema is applied (for existing databases)
-  await runMigrations(db);
+async function initDbIfNeeded(passedDb) {
+  const db = await resolveDb(passedDb);
+  await ensureIndexes(db);
 
   const careerSyncResult = await seedCareerLibrary(db);
   if (careerSyncResult?.synced) {
     console.log(`📌 Synced careers: ${careerSyncResult.total}/${careerSyncResult.expected}`);
   }
 
-  // Keep Explore catalog in sync with careerLibrary (including generated large dataset).
   const jobsSyncResult = await syncJobsFromCareerLibrary(db);
   if (jobsSyncResult?.synced) {
     console.log(`📚 Synced jobs catalog: ${jobsSyncResult.total}/${jobsSyncResult.expected}`);
   }
 
-  const userCount = await getCount(db, 'users');
-  let seeded = false;
-  if (userCount === 0) {
-    await execSql(db, seedSql);
-    seeded = true;
-  }
-
+  const userCount = await db.collection(COLLECTIONS.users).countDocuments();
   await ensureAdminAccount(db);
-  return { seeded, userCount };
+  return { seeded: false, userCount };
 }
 
-async function seedCareerLibrary(db, options = {}) {
+async function seedCareerLibrary(passedDb, options = {}) {
+  const db = await resolveDb(passedDb);
   const force = Boolean(options.force);
-  const onProgress = options.onProgress;
   const batchSize = clampBatchSize(options.batchSize, 500);
   const careers = buildCareerRecords();
-  const currentCount = await getCount(db, 'careers').catch(() => 0);
+  const collection = db.collection(COLLECTIONS.careers);
+  const currentCount = await collection.countDocuments().catch(() => 0);
   const expected = careers.length;
 
   if (!force && currentCount >= Math.floor(expected * 0.98)) {
     return { synced: false, total: currentCount, expected };
   }
 
-  const query = `
-    INSERT INTO careers (name, category, required_skills, salary_range, job_outlook, description)
-    VALUES (?, ?, ?, ?, ?, ?)
-    ON CONFLICT(name) DO UPDATE SET
-      category = excluded.category,
-      required_skills = excluded.required_skills,
-      salary_range = excluded.salary_range,
-      job_outlook = excluded.job_outlook,
-      description = excluded.description
-  `;
-
-  await upsertInBatches({
+  await bulkUpsert({
     db,
+    collectionName: COLLECTIONS.careers,
     rows: careers,
-    query,
     batchSize,
-    onProgress,
+    onProgress: options.onProgress,
     tableName: 'careers',
-    mapParams: (c) => [
-      c.name,
-      c.category,
-      JSON.stringify(c.required_skills || []),
-      c.salary_range,
-      c.job_outlook,
-      c.description
-    ]
+    buildUpdate: (c) => ({
+      updateOne: {
+        filter: { name: c.name },
+        update: {
+          $set: {
+            category: c.category,
+            required_skills: Array.isArray(c.required_skills) ? c.required_skills : [],
+            salary_range: c.salary_range,
+            job_outlook: c.job_outlook,
+            description: c.description
+          },
+          $setOnInsert: {
+            name: c.name,
+            question_count: 0,
+            answer_count: 0,
+            mention_frequency: 0,
+            weighted_score: 0,
+            created_at: new Date()
+          }
+        },
+        upsert: true
+      }
+    })
   });
 
-  const total = await getCount(db, 'careers').catch(() => expected);
+  const total = await collection.countDocuments().catch(() => expected);
   return { synced: true, total, expected };
 }
 
-async function syncJobsFromCareerLibrary(db, options = {}) {
+async function syncJobsFromCareerLibrary(passedDb, options = {}) {
+  const db = await resolveDb(passedDb);
   const force = Boolean(options.force);
-  const onProgress = options.onProgress;
   const batchSize = clampBatchSize(options.batchSize, 500);
-
-  await ensureJobsTable(db);
 
   const careers = buildCareerRecords();
   const expected = careers.length;
-  const currentCount = await getCount(db, 'jobs').catch(() => 0);
+  const collection = db.collection(COLLECTIONS.jobs);
+  const currentCount = await collection.countDocuments().catch(() => 0);
 
   if (!force && currentCount >= Math.floor(expected * 0.98)) {
     return { synced: false, total: currentCount, expected };
   }
 
-  const query = `
-    INSERT INTO jobs (title, category, tags, image_url, source)
-    VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT(title) DO UPDATE SET
-      category = excluded.category,
-      tags = excluded.tags,
-      image_url = excluded.image_url,
-      source = excluded.source
-  `;
-
-  await upsertInBatches({
+  await bulkUpsert({
     db,
+    collectionName: COLLECTIONS.jobs,
     rows: careers,
-    query,
     batchSize,
-    onProgress,
+    onProgress: options.onProgress,
     tableName: 'jobs',
-    mapParams: (c) => [
-      c.name,
-      c.category,
-      JSON.stringify(c.required_skills || []),
-      getIconForCategory(c.category),
-      'careerLibrary'
-    ]
+    buildUpdate: (c) => ({
+      updateOne: {
+        filter: { title: c.name },
+        update: {
+          $set: {
+            title: c.name,
+            category: c.category,
+            tags: Array.isArray(c.required_skills) ? c.required_skills : [],
+            image_url: getIconForCategory(c.category),
+            source: 'careerLibrary'
+          },
+          $setOnInsert: { created_at: new Date() }
+        },
+        upsert: true
+      }
+    })
   });
 
-  const total = await getCount(db, 'jobs').catch(() => expected);
+  const total = await collection.countDocuments().catch(() => expected);
   return { synced: true, total, expected };
 }
 
@@ -254,132 +226,54 @@ async function syncCareersFromCareerLibrary(db, options = {}) {
   return seedCareerLibrary(db, options);
 }
 
-async function runMigrations(db) {
-  console.log('🔧 Running migrations...');
-  
-  // Migration: Add username column to users table
-  // Check if username column exists using PRAGMA table_info
-  const columnInfo = await new Promise((resolve, reject) => {
-    db.all("PRAGMA table_info(users)", (err, rows) => {
-      if (err) return reject(err);
-      resolve(rows || []);
-    });
-  });
-  
-  const hasUsername = columnInfo.some(col => col.name === 'username');
-  
-  if (hasUsername) {
-    console.log('✅ Username column already exists');
-  } else {
-    console.log('📝 Adding username column to users table...');
-    await new Promise((resolve, reject) => {
-      db.run('ALTER TABLE users ADD COLUMN username VARCHAR(100)', (err) => {
-        if (err) return reject(err);
-        
-        db.run('CREATE INDEX IF NOT EXISTS idx_users_username ON users(username)', (err) => {
-          if (err) console.warn('⚠️ Warning: Failed to create username index:', err.message);
-          console.log('✅ Username column added successfully');
-          resolve();
-        });
-      });
-    });
-  }
-  
-  // Migration: Add last_login column if not exists
-  const hasLastLogin = columnInfo.some(col => col.name === 'last_login');
-  if (!hasLastLogin) {
-    console.log('📝 Adding last_login column to users table...');
-    await new Promise((resolve, reject) => {
-      db.run('ALTER TABLE users ADD COLUMN last_login DATETIME', (err) => {
-        if (err) return reject(err);
-        console.log('✅ last_login column added successfully');
-        resolve();
-      });
-    });
-  }
-  
-  console.log('✅ Migrations complete');
-}
-
-async function ensureAdminAccount(db) {
+async function ensureAdminAccount(passedDb) {
   if (!ADMIN_EMAIL || !ADMIN_PASSWORD) return;
+  const db = await resolveDb(passedDb);
+  const users = db.collection(COLLECTIONS.users);
+  const normalizedEmail = String(ADMIN_EMAIL).trim().toLowerCase();
 
-  const dbGet = (sql, params = []) => new Promise((resolve, reject) => {
-    db.get(sql, params, (err, row) => {
-      if (err) return reject(err);
-      resolve(row || null);
-    });
-  });
-
-  const dbRun = (sql, params = []) => new Promise((resolve, reject) => {
-    db.run(sql, params, function (err) {
-      if (err) return reject(err);
-      resolve(this);
-    });
-  });
-  
-  // Check if username column exists
-  const columnInfo = await new Promise((resolve, reject) => {
-    db.all("PRAGMA table_info(users)", (err, rows) => {
-      if (err) return reject(err);
-      resolve(rows || []);
-    });
-  });
-  
-  const hasUsername = columnInfo.some(col => col.name === 'username');
-  
-  await dbRun(
-    "UPDATE users SET user_type = 'professional' WHERE user_type = 'admin' AND email != ?",
-    [ADMIN_EMAIL]
+  await users.updateMany(
+    { user_type: 'admin', email: { $ne: normalizedEmail } },
+    { $set: { user_type: 'professional' } }
   );
-  
-  let admin = null;
-  try {
-    admin = await dbGet('SELECT id FROM users WHERE email = ?', [ADMIN_EMAIL]);
-  } catch {
-    admin = null;
-  }
 
-  // If target admin email not found but username "admin" exists (e.g. seeded data), reuse that row.
-  if (!admin && hasUsername) {
-    try {
-      const byUsername = await dbGet('SELECT id FROM users WHERE username = ?', ['admin']);
-      if (byUsername?.id) {
-        admin = { id: byUsername.id };
-      }
-    } catch {
-      // ignore and continue with insert path
-    }
+  let admin = await users.findOne({ email: normalizedEmail });
+  if (!admin) {
+    admin = await users.findOne({ username: 'admin' });
   }
 
   const passwordHash = await bcrypt.hash(ADMIN_PASSWORD, 10);
-  
+  const now = new Date();
+
   if (!admin) {
-    if (hasUsername) {
-      await dbRun(
-        'INSERT INTO users (email, username, password_hash, user_type) VALUES (?, ?, ?, ?)',
-        [ADMIN_EMAIL, 'admin', passwordHash, 'admin']
-      );
-    } else {
-      await dbRun(
-        'INSERT INTO users (email, password_hash, user_type) VALUES (?, ?, ?)',
-        [ADMIN_EMAIL, passwordHash, 'admin']
-      );
-    }
+    await users.insertOne({
+      _id: new ObjectId(),
+      email: normalizedEmail,
+      username: 'admin',
+      password_hash: passwordHash,
+      user_type: 'admin',
+      created_at: now,
+      last_login: null
+    });
     return;
   }
 
-  if (hasUsername) {
-    await dbRun(
-      'UPDATE users SET email = ?, password_hash = ?, user_type = ?, username = ? WHERE id = ?',
-      [ADMIN_EMAIL, passwordHash, 'admin', 'admin', admin.id]
-    );
-  } else {
-    await dbRun(
-      'UPDATE users SET email = ?, password_hash = ?, user_type = ? WHERE id = ?',
-      [ADMIN_EMAIL, passwordHash, 'admin', admin.id]
-    );
-  }
+  const filter = admin._id ? { _id: admin._id } : { _id: toObjectId(admin._id) };
+  await users.updateOne(filter || { _id: admin._id }, {
+    $set: {
+      email: normalizedEmail,
+      username: 'admin',
+      password_hash: passwordHash,
+      user_type: 'admin'
+    }
+  });
 }
 
-module.exports = { initDbIfNeeded, syncJobsFromCareerLibrary, syncCareersFromCareerLibrary };
+module.exports = {
+  initDbIfNeeded,
+  ensureIndexes,
+  ensureAdminAccount,
+  seedCareerLibrary,
+  syncJobsFromCareerLibrary,
+  syncCareersFromCareerLibrary
+};

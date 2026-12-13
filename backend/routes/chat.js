@@ -11,13 +11,16 @@ const {
   hydrateConversationState
 } = require('../services/questionEngine');
 const llmScorer = require('../services/llmScorer');
-const { isEnabled: isLlmEnabled } = llmScorer;
+const { detectLanguageFromTexts, getOpenersForLanguage } = require('../services/languageDetector');
+const { isEnabled: isLlmEnabled, cleanBotReplyText, extractSuggestedQuestionsFromText } = llmScorer;
+const { scoreAllCareersAsync } = require('../services/matcher');
 const {
   mirrorChatMessage,
   mirrorCareerProbabilities,
   deleteMirroredConversationData,
   deleteMirroredUserHistory
 } = require('../services/userDataStore');
+const { COLLECTIONS, getDb, asArray } = require('../services/dbAdapter');
 
 const MEMORY_MESSAGES = [];
 const MIN_CONF_SCORE = 1;
@@ -39,7 +42,28 @@ function isPotentialQuestionText(message) {
   return text.includes('?');
 }
 
+// Nhận diện câu hỏi người dùng GỬI CHO AI bằng dấu hiệu xác định, dùng để hiệu chỉnh
+// kết quả phân loại của LLM (LLM hay xếp cả câu phát biểu về bản thân thành "question"
+// khi chưa có pending_question, khiến tín hiệu nghề nghiệp bị bỏ qua).
+function looksLikeUserQuestionToBot(message) {
+  const raw = String(message || '').trim();
+  if (!raw) return false;
+  if (raw.includes('?')) return true;
+  const n = raw
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (/^(cho toi hoi|cho minh hoi|toi muon hoi|minh muon hoi|toi co the hoi)\b/.test(n)) return true;
+  if (/\b(lam sao|tai sao|the nao|bao nhieu|o dau|khi nao|nghe nao|nganh nao|co phai khong|duoc khong)\b/.test(n)) return true;
+  if (/^(ban|may) (co the|la ai|ten|bao nhieu|co phai)\b/.test(n)) return true;
+  return false;
+}
+
 function safeParse(value, fallback) {
+  if (Array.isArray(value) || (value && typeof value === 'object')) return value;
   try {
     return JSON.parse(value);
   } catch {
@@ -56,35 +80,107 @@ function normalizeUserType(value) {
 }
 
 async function loadProfileUserTypeFromDb(userId) {
-  if (!global.db || !userId) return null;
-  const row = await new Promise((resolve) => {
-    global.db.get(
-      'SELECT education_level FROM profiles WHERE user_id = ? LIMIT 1',
-      [userId],
-      (err, r) => {
-        if (err) return resolve(null);
-        resolve(r || null);
-      }
+  if (!userId) return null;
+  try {
+    const db = await getDb();
+    const row = await db.collection(COLLECTIONS.profiles).findOne(
+      { user_id: String(userId) },
+      { projection: { education_level: 1 } }
     );
-  });
-  return normalizeUserType(row?.education_level);
+    return normalizeUserType(row?.education_level);
+  } catch {
+    return null;
+  }
 }
 
-function makeConversationalQuestion(question, turnIndex = 0) {
+function makeConversationalQuestion(question, turnIndex = 0, language = null) {
   const text = String(question || '').trim();
   if (!text) return '';
   if (/^(cảm ơn|mình hiểu|mình ghi nhận|rất tốt|tuyệt vời|điều đó rất hữu ích)/i.test(text)) {
     return text;
   }
 
-  const openers = [
-    'Cảm ơn bạn đã chia sẻ.',
-    'Mình hiểu hơn về bạn rồi.',
-    'Thông tin này rất hữu ích cho tư vấn.'
-  ];
+  // Opener phải cùng ngôn ngữ với tin nhắn người dùng; ngôn ngữ chưa có opener thì
+  // giữ nguyên câu hỏi của LLM thay vì chèn opener sai ngôn ngữ.
+  let openers = getOpenersForLanguage(language);
+  if (openers.length === 0 && language && language.code) return text;
+  if (openers.length === 0) {
+    // Chưa detect được ngôn ngữ: suy ra từ chính câu hỏi (Việt có dấu / còn lại coi là Anh).
+    const looksVietnamese = /[àáảãạăâèéẻẽẹêìíỉĩịòóỏõọôơùúủũụưừứửữựỳýỷỹỵđ]/i.test(text);
+    openers = getOpenersForLanguage({ code: looksVietnamese ? 'vi' : 'en' });
+  }
   const idx = Math.abs(Number(turnIndex || 0)) % openers.length;
   return `${openers[idx]} ${text}`;
 }
+
+const REMINDER_PREFIXES = {
+  vi: 'Để tiếp tục tư vấn, mình nhắc lại câu hỏi trước đó: ',
+  en: 'To continue, here is my previous question again: ',
+  es: 'Para continuar, repito mi pregunta anterior: ',
+  fr: 'Pour continuer, je répète ma question précédente : ',
+  de: 'Um fortzufahren, hier ist meine vorherige Frage noch einmal: ',
+  pt: 'Para continuar, repito minha pergunta anterior: ',
+  it: 'Per continuare, ripeto la mia domanda precedente: ',
+  id: 'Untuk melanjutkan, saya ulangi pertanyaan sebelumnya: ',
+  nl: 'Om verder te gaan, hier is mijn vorige vraag nog eens: '
+};
+
+function reminderPrefix(language) {
+  if (!language || !language.code) return REMINDER_PREFIXES.vi;
+  return REMINDER_PREFIXES[language.code] || '';
+}
+
+const GENERIC_QUESTIONS_BY_LANGUAGE = {
+  vi: [
+    'Bạn có thể kể thêm về kỹ năng hoặc môn học/hoạt động mà bạn làm tốt nhất không?',
+    'Điều gì khiến bạn hứng thú nhất khi nghĩ về công việc tương lai?',
+    'Bạn thích làm việc với con người, số liệu, máy tính hay sáng tạo nội dung hơn? Vì sao?',
+    'Bạn muốn ưu tiên điều gì nhất khi chọn nghề: thu nhập, sự ổn định, đam mê hay cân bằng thời gian?',
+    'Bạn đã từng thử hoạt động hay dự án nào khiến bạn thấy hợp với mình chưa?'
+  ],
+  en: [
+    'Can you tell me more about the skill, subject, or activity you do best?',
+    'What excites you most when you think about your future job?',
+    'Do you prefer working with people, numbers, computers, or creating content? Why?',
+    'What matters most to you when choosing a career: income, stability, passion, or work-life balance?',
+    'Have you tried any activity or project that felt like a good fit for you?'
+  ],
+  es: [
+    '¿Puedes contarme más sobre la habilidad, asignatura o actividad en la que mejor te va?',
+    '¿Qué te entusiasma más al pensar en tu futuro empleo?',
+    '¿Prefieres trabajar con personas, números, computadoras o crear contenido? ¿Por qué?'
+  ],
+  fr: [
+    'Pouvez-vous me dire davantage sur la matière ou l\'activité dans laquelle vous réussissez le mieux ?',
+    'Qu\'est-ce qui vous enthousiasme le plus quand vous pensez à votre futur métier ?',
+    'Préférez-vous travailler avec des personnes, des chiffres, des ordinateurs ou créer du contenu ? Pourquoi ?'
+  ],
+  de: [
+    'Kannst du mir mehr über die Fähigkeit, das Fach oder die Aktivität erzählen, in der du am besten bist?',
+    'Was begeistert dich am meisten, wenn du an deinen künftigen Beruf denkst?',
+    'Arbeitest du lieber mit Menschen, Zahlen, Computern oder kreativen Inhalten? Warum?'
+  ],
+  pt: [
+    'Você pode me contar mais sobre a habilidade, matéria ou atividade em que você vai melhor?',
+    'O que mais te anima ao pensar no seu futuro trabalho?',
+    'Você prefere trabalhar com pessoas, números, computador ou criar conteúdo? Por quê?'
+  ],
+  it: [
+    'Puoi raccontarmi di più sulla materia o attività in cui riesci meglio?',
+    'Cosa ti entusiasma di più pensando al tuo futuro lavoro?',
+    'Preferisci lavorare con persone, numeri, computer o creare contenuti? Perché?'
+  ],
+  id: [
+    'Bisakah kamu ceritakan lebih banyak tentang keterampilan, mata pelajaran, atau aktivitas yang paling kamu kuasai?',
+    'Apa yang paling membuatmu bersemangat saat memikirkan pekerjaan masa depanmu?',
+    'Kamu lebih suka bekerja dengan orang, angka, komputer, atau membuat konten? Mengapa?'
+  ],
+  nl: [
+    'Kun je meer vertellen over het vak of de activiteit waarin je het beste bent?',
+    'Wat enthousiasmeert je het meest als je aan je toekomstige baan denkt?',
+    'Werk je liever met mensen, cijfers, computers of creatieve content? Waarom?'
+  ]
+};
 
 function normalizeSuggestionText(value) {
   return String(value || '').replace(/\s+/g, ' ').trim();
@@ -94,6 +190,26 @@ function isQuestionSuggestion(text) {
   const value = normalizeSuggestionText(text).toLowerCase();
   if (!value) return false;
   return value.includes('?');
+}
+
+// Câu hỏi phỏng vấn kiểu chatbot hỏi ngược lại người dùng ("Bạn giỏi môn gì?", "Bạn đang học ngành gì?")
+// không bao giờ được hiện làm suggestion để người dùng bấm gửi ngược lại chatbot.
+function isInterviewStyleQuestion(text) {
+  const n = normalizeSuggestionText(text)
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!n) return false;
+  if (/^(ban|may|cau) co the\b/.test(n)) return false;
+  if (/\btoi\b/.test(n) && /^(ban|may|cau)\b/.test(n) && /\b(nghi|goi y|tu van| danh gia|nhan xet)/.test(n)) return false;
+  if (/\btoi\b/.test(n) && /\b(khong|co)\b.*\?$/.test(`${n} ?`)) {
+    // Dạng "Bạn có nghĩ tôi hợp... không?" là user hỏi bot về chính mình -> cho phép.
+    if (/\b(nghi|hop|phu hop)\b/.test(n)) return false;
+  }
+  return /^(ban|may|cau) (gioi|dang|thich|hoc|lam|muon|da|se|uoc|dinh|co|hay|ke|chia se|cho biet)\b/.test(n);
 }
 
 function isAnswerSuggestion(text) {
@@ -109,44 +225,74 @@ function isAnswerSuggestion(text) {
 }
 
 function stripInlineSuggestionText(text) {
-  const lines = String(text || '')
-    .replace(/\r\n/g, '\n')
-    .split('\n');
-
-  const filtered = lines.filter((line) => {
-    const value = String(line || '').trim();
-    if (!value) return true;
-    return !/(suggested question|suggested answer|gợi ý câu hỏi|goi y cau hoi|gợi ý câu trả lời|goi y cau tra loi)\s*:/i.test(value);
-  });
-
-  return filtered.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  return cleanBotReplyText(text);
 }
 
-function pickSuggestedQuestions(suggestions, mode = 'question') {
-  const normalized = Array.isArray(suggestions)
-    ? suggestions
-      .map((item) => normalizeSuggestionText(item))
-      .filter(Boolean)
-    : [];
+function extractInlineSuggestedQuestions(text) {
+  return {
+    text: cleanBotReplyText(text),
+    questions: extractSuggestedQuestionsFromText(text)
+  };
+}
 
-  if (normalized.length === 0) return [];
+function normalizeSuggestionKey(text) {
+  return normalizeSuggestionText(text).toLowerCase().replace(/[\s?!.]+$/u, '').trim();
+}
 
-  let filtered = [];
-  if (mode === 'answer') {
-    filtered = normalized.filter((item) => isAnswerSuggestion(item));
-    if (filtered.length === 0) {
-      filtered = normalized.filter((item) => !item.includes('?'));
+// Suggestion là tập gợi ý gửi nhanh gồm CẢ câu trả lời sẵn cho câu hỏi bot vừa đặt
+// LẪN câu hỏi người dùng có thể hỏi ngược lại chatbot. Điều kiện loại duy nhất:
+// không được là câu phỏng vấn mà chatbot sẽ tự hỏi user, và không lặp lại câu bot vừa hỏi.
+function mergeSuggestionItems(items, botQuestionText = null) {
+  const botKey = botQuestionText ? normalizeSuggestionKey(botQuestionText) : '';
+  const answers = [];
+  const questions = [];
+  const seen = new Set();
+  for (const raw of items || []) {
+    const text = normalizeSuggestionText(raw);
+    if (!text) continue;
+    const key = normalizeSuggestionKey(text);
+    if (!key || seen.has(key)) continue;
+    if (botKey && (botKey === key || (key.length >= 5 && botKey.includes(key)))) continue;
+    if (isQuestionSuggestion(text)) {
+      if (isInterviewStyleQuestion(text)) continue;
+      questions.push(text);
+    } else {
+      answers.push(text);
     }
-  } else {
-    filtered = normalized.filter((item) => isQuestionSuggestion(item));
+    seen.add(key);
   }
+  return [...answers, ...questions].slice(0, 6);
+}
 
-  if (filtered.length === 0) {
-    filtered = normalized;
-  }
+function mergeSuggestionLists(answerItems, questionItems, botQuestionText = null) {
+  return mergeSuggestionItems([...(answerItems || []), ...(questionItems || [])], botQuestionText);
+}
 
-  const unique = Array.from(new Set(filtered)).slice(0, 3);
-  return unique;
+function pickSuggestedQuestions(suggestions, mode = 'question', botQuestionText = null) {
+  // mode chỉ còn mang tính tham khảo tương thích cũ: phân loại theo nội dung thực tế
+  // để luôn trộn được cả gợi ý trả lời lẫn câu hỏi hỏi ngược chatbot.
+  void mode;
+  return mergeSuggestionItems(Array.isArray(suggestions) ? suggestions : [], botQuestionText);
+}
+
+function computeSuggestionType(suggestions) {
+  const items = Array.isArray(suggestions) ? suggestions : [];
+  const hasQuestion = items.some((s) => isQuestionSuggestion(s));
+  const hasAnswer = items.some((s) => !isQuestionSuggestion(s));
+  if (hasAnswer && hasQuestion) return 'mixed';
+  if (hasQuestion) return 'question';
+  return 'answer';
+}
+
+// Chọn số nghề hiển thị động theo ngưỡng tương đối với nghề dẫn đầu,
+// thay vì luôn hiện đúng 10 nghề kể cả khi chỉ có 1-2 ứng viên thực sự mạnh.
+function selectDisplayRecommendations(sortedRecommendations) {
+  if (!Array.isArray(sortedRecommendations) || sortedRecommendations.length === 0) return [];
+  const sorted = [...sortedRecommendations].sort((a, b) => Number(b.match_score || 0) - Number(a.match_score || 0));
+  const topScore = Number(sorted[0].match_score || 0);
+  const threshold = Math.max(20, topScore * 0.7);
+  const picked = sorted.filter((r) => Number(r.match_score || 0) >= threshold);
+  return (picked.length ? picked : sorted.slice(0, 1)).slice(0, 10);
 }
 
 function normalizeRecommendationsWithProbability(recommendations) {
@@ -224,48 +370,57 @@ function buildAnswersText(state, latestMessage) {
 }
 
 async function loadConversationState(convId, userId, userTypeFallback) {
-  if (!global.db || !convId || !userId) return null;
-  const row = await new Promise((resolve) => {
-    global.db.get(
-      'SELECT state_json FROM conversation_state WHERE conversation_id = ? AND user_id = ? LIMIT 1',
-      [convId, userId],
-      (err, r) => {
-        if (err) return resolve(null);
-        resolve(r || null);
-      }
-    );
-  });
-  if (!row?.state_json) return null;
-  const parsed = safeParse(row.state_json, null);
-  if (!parsed) return null;
-  return hydrateConversationState(convId, parsed, userTypeFallback);
+  if (!convId || !userId) return null;
+  try {
+    const db = await getDb();
+    const row = await db.collection(COLLECTIONS.conversationState).findOne({
+      conversation_id: convId,
+      user_id: String(userId)
+    });
+    const parsed = row?.state || safeParse(row?.state_json, null);
+    if (!parsed) return null;
+    return hydrateConversationState(convId, parsed, userTypeFallback);
+  } catch {
+    return null;
+  }
 }
 
 async function saveConversationState(convId, userId, state) {
-  if (!global.db || !convId || !userId || !state) return;
+  if (!convId || !userId || !state) return;
   const payload = serializeConversationState(state);
   if (!payload) return;
-  await new Promise((resolve) => {
-    global.db.run(
-      `INSERT INTO conversation_state (conversation_id, user_id, state_json, updated_at)
-       VALUES (?, ?, ?, datetime('now'))
-       ON CONFLICT(conversation_id) DO UPDATE SET
-         state_json = excluded.state_json,
-         updated_at = datetime('now')`,
-      [convId, userId, JSON.stringify(payload)],
-      () => resolve()
+  try {
+    const db = await getDb();
+    await db.collection(COLLECTIONS.conversationState).updateOne(
+      { conversation_id: convId },
+      {
+        $set: {
+          conversation_id: convId,
+          user_id: String(userId),
+          state: payload,
+          updated_at: new Date()
+        },
+        $setOnInsert: { created_at: new Date() }
+      },
+      { upsert: true }
     );
-  });
+  } catch {
+    // persistence is best-effort for conversation state
+  }
 }
 
-async function runDb(sql, params = []) {
-  if (!global.db) return;
-  await new Promise((resolve, reject) => {
-    global.db.run(sql, params, (err) => {
-      if (err) return reject(err);
-      resolve();
-    });
-  });
+function serializeMessage(doc) {
+  if (!doc) return doc;
+  const isBot = String(doc.sender || '').toLowerCase() === 'bot';
+  return {
+    id: String(doc._id),
+    conversation_id: doc.conversation_id,
+    user_id: doc.user_id ? String(doc.user_id) : null,
+    sender: doc.sender,
+    message: isBot ? (cleanBotReplyText(doc.message) || doc.message) : doc.message,
+    node_id: doc.node_id || null,
+    created_at: doc.created_at ? new Date(doc.created_at).toISOString() : undefined
+  };
 }
 
 
@@ -341,15 +496,21 @@ router.post('/message', requireAuth, async (req, res) => {
       currentMessage: message
     });
 
-    const resolvedIntent = turnIntent?.intent || (isPotentialQuestionText(message) ? 'question' : 'answer');
+    let resolvedIntent = turnIntent?.intent || (isPotentialQuestionText(message) ? 'question' : 'answer');
+// Hiệu chỉnh xác định: câu phát biểu về bản thân không có dấu hiệu hỏi AI thì không thể là "question".
+if (resolvedIntent === 'question' && !looksLikeUserQuestionToBot(message)) {
+  resolvedIntent = 'answer';
+}
     const userAskedQuestion = resolvedIntent === 'question' || resolvedIntent === 'both';
     const userAnsweredPending = resolvedIntent === 'answer' || resolvedIntent === 'both';
 
-    // Chỉ ghi nhận vào bộ tính điểm khi user đang TRẢ LỜI câu hỏi của AI.
-    // Nếu user đang HỎI AI thì không cộng vào answers dùng để tính xác suất nghề nghiệp.
-    if (message && userAnsweredPending && hasPendingQuestion) {
+    // Ghi nhận vào bộ tính điểm khi user đang trình bày thông tin (trả lời câu hỏi của AI
+    // hoặc phát biểu tín hiệu nghề nghiệp ngay từ tin nhắn đầu session).
+    // Nếu user đang HỎI AI thì không cộng vào answers dùng để tính độ phù hợp nghề nghiệp.
+    // Câu chào hỏi vẫn được ghi nhưng matcher sẽ lọc bỏ như tín hiệu vô giá trị.
+    if (message && userAnsweredPending) {
       const questionId = state.lastQuestionId || current_node || 'ai_chat';
-      recordAnswer(convId, questionId, message, state.lastQuestionText);
+      recordAnswer(convId, questionId, message, state.lastQuestionText || '');
     }
 
     state.refinementMode = Boolean(state.refinementMode) || Boolean(request_more);
@@ -372,103 +533,107 @@ router.post('/message', requireAuth, async (req, res) => {
       a: a?.answer || ''
     }));
 
-    // Determine if we have enough information for AI recommendations
-    // Minimum 5 answers for accurate scoring (more data = better results)
-    const minAnswersForRecommendation = state.refinementMode
-      ? Math.max(22, 16 + (state.forceDeeperRefinement ? 8 : 0))
-      : 16;
-    const maxQuestions = state.refinementMode
-      ? (state.forceDeeperRefinement ? 44 : 34)
-      : 28; // Ask substantially more before concluding
+    // Ngôn ngữ của tin nhắn hiện tại quyết định ngôn ngữ trả lời; tin nhắn mơ hồ thì lùi về lịch sử.
+    const userLanguage = detectLanguageFromTexts([
+      message || '',
+      ...[...allAnswers].reverse().map((a) => a?.answer || '')
+    ]);
 
-    let recommendations = null;
-    let completed = false;
-
-    // Use AI to generate recommendations when we have enough information
     const requiredRefinementQuestions = getRequiredRefinementQuestions(state, request_more);
-    const canConcludeByRefinement = !state.refinementMode || refinementQuestionCount >= requiredRefinementQuestions;
 
-    if (userAnsweredPending && totalAnswers >= minAnswersForRecommendation && totalAnswers <= maxQuestions && !request_more && canConcludeByRefinement) {
+    let allScores = [];
+    let recommendations = null;
+    const completed = false;
+
+    // Cách ly theo session: chỉ các câu trả lời trong conversation hiện tại (và kỹ năng/sở thích
+    // hệ thống thu thập trong đúng session này) mới được dùng để chấm điểm.
+    // Skills/interests lưu trong profile của các session trước bị loại khỏi quá trình chấm.
+    const hasSessionSignals = Boolean(state.collectedSkills?.length || state.collectedInterests?.length);
+
+    if (totalAnswers > 0 || hasSessionSignals) {
       try {
-        const aiRec = await llmScorer.generateCareerRecommendations({
-          userType: effectiveUserType || 'high_school',
-          profile: state.profile || bodyProfile || null,
-          memoryAnswers: allAnswers
-        });
-
-        if (aiRec && aiRec.recommendations && aiRec.recommendations.length >= 6) {
-          recommendations = normalizeRecommendationsWithProbability(aiRec.recommendations);
-          completed = true;
+        const baseMatcherProfile = buildProfileFromState(state.profile || bodyProfile || null, state, effectiveUserType);
+        const matcherProfile = {
+          ...baseMatcherProfile,
+          skills: JSON.stringify(Array.isArray(state.collectedSkills) ? state.collectedSkills : []),
+          interests: JSON.stringify(Array.isArray(state.collectedInterests) ? state.collectedInterests : [])
+        };
+        const matcherAnswers = {
+          answers: allAnswers.map((a) => ({ q: a?.question || a?.q || '', a: a?.answer || a?.a || '' })),
+          skills: Array.isArray(state.collectedSkills) ? state.collectedSkills : [],
+          interests: Array.isArray(state.collectedInterests) ? state.collectedInterests : []
+        };
+        allScores = await scoreAllCareersAsync(matcherProfile, matcherAnswers);
+        if (allScores.length > 0) {
+          recommendations = normalizeRecommendationsWithProbability(selectDisplayRecommendations(allScores));
         }
       } catch (error) {
-        console.error('AI recommendation error:', error);
-        // Fall back to continue asking questions
+        console.error('Deterministic career scoring error:', error);
+        allScores = [];
+        recommendations = null;
       }
     }
 
-    // Force completion if we've asked too many questions
-    if (userAnsweredPending && !completed && totalAnswers >= maxQuestions && canConcludeByRefinement) {
-      try {
-        const aiRec = await llmScorer.generateCareerRecommendations({
-          userType: effectiveUserType || 'high_school',
-          profile: state.profile || bodyProfile || null,
-          memoryAnswers: allAnswers
-        });
-
-        if (aiRec && aiRec.recommendations) {
-          recommendations = normalizeRecommendationsWithProbability(aiRec.recommendations);
-          completed = true;
-        }
-      } catch (error) {
-        console.error('Final AI recommendation error:', error);
-      }
-    }
-
-    if (state.refinementMode && !canConcludeByRefinement) {
-      completed = false;
-      recommendations = null;
-    }
+    // Hồ sơ gửi cho LLM cũng được cách ly theo session: bỏ skills/interests lưu từ các session trước,
+    // chỉ giữ thông tin loại người dùng (education_level) và nội dung hội thoại của session hiện tại.
+    const sessionProfileForLLM = (() => {
+      const rawProfile = state.profile || bodyProfile || null;
+      if (!rawProfile || typeof rawProfile !== 'object') return rawProfile;
+      const sanitized = { ...rawProfile };
+      delete sanitized.skills;
+      delete sanitized.interests;
+      return sanitized;
+    })();
 
     let botReply = '';
     let nextNode = null;
     let suggestedQuestions = [];
     let suggestionMode = 'question';
 
-    if (completed && Array.isArray(recommendations) && recommendations.length) {
-      const top = recommendations.slice(0, 10);
-      const lines = top.map((r, idx) => `${idx + 1}. ${r.career_name} (${r.match_score}/100)`);
-      botReply = `Mình đã phân tích xong và tìm ra những nghề nghiệp phù hợp nhất với bạn.\n\nTop gợi ý:\n${lines.join('\n')}\n\nChi tiết phân tích đã được cập nhật trong biểu đồ bên dưới.`;
-      nextNode = null;
-      suggestionMode = 'question';
-      suggestedQuestions = pickSuggestedQuestions([], suggestionMode);
-    } else {
-      // Use AI to generate the next question
-      if (!llmScorer.isEnabled()) {
-        botReply = 'Hiện backend chưa được cấu hình LLM (thiếu GROQ_API_KEY), nên hệ thống không thể tư vấn. Bạn hãy cấu hình GROQ_API_KEY trên Render và redeploy backend để tiếp tục.';
+    function applyFallbackQuestion() {
+      // Bank câu hỏi tĩnh chỉ có tiếng Việt: khi user dùng ngôn ngữ khác, bỏ qua bank
+      // để không trộn ngôn ngữ trong câu trả lời, dùng bộ câu hỏi generic đã localize.
+      const useStaticBank = !userLanguage || !userLanguage.code || userLanguage.code === 'vi';
+      const fallbackQ = useStaticBank ? getNextQuestion(convId, effectiveUserType) : null;
+      if (fallbackQ && fallbackQ.text) {
+        const conversationalQuestion = makeConversationalQuestion(
+          fallbackQ.text,
+          aiQuestionCount + refinementQuestionCount,
+          userLanguage
+        );
+        state.lastQuestionId = fallbackQ.id || 'ai_chat';
+        state.lastQuestionText = conversationalQuestion;
+        state.lastQuestionOptions = Array.isArray(fallbackQ.options) ? fallbackQ.options : [];
+        if (state.askedQuestions && fallbackQ.id) state.askedQuestions.add(fallbackQ.id);
+        botReply = conversationalQuestion;
         nextNode = 'ai_chat';
-        const fallbackSuggestions = pickSuggestedQuestions([], 'question');
-        return res.status(503).json({
-          success: false,
-          error: botReply,
-          data: {
-            bot_reply: botReply,
-            options: fallbackSuggestions,
-            suggested_questions: fallbackSuggestions,
-            suggested_question: fallbackSuggestions[0] || '',
-            suggestion_type: 'question',
-            next_node: nextNode,
-            conversation_id: convId,
-            completed: false
-          }
-        });
+        suggestionMode = 'answer';
+        suggestedQuestions = mergeSuggestionLists(state.lastQuestionOptions, [], conversationalQuestion);
+        return true;
       }
+      const genericQuestions = GENERIC_QUESTIONS_BY_LANGUAGE[userLanguage?.code]
+        || GENERIC_QUESTIONS_BY_LANGUAGE.en;
+      const generic = genericQuestions[totalAnswers % genericQuestions.length];
+      state.lastQuestionId = `ai_question_${aiQuestionCount + 1}`;
+      state.lastQuestionText = generic;
+      state.lastQuestionOptions = [];
+      botReply = generic;
+      nextNode = 'ai_chat';
+      suggestionMode = 'question';
+      suggestedQuestions = [];
+      return true;
+    }
 
-      if (userAskedQuestion) {
+    {
+      if (!llmScorer.isEnabled()) {
+        applyFallbackQuestion();
+      } else if (userAskedQuestion) {
         const consultationReply = await llmScorer.generateCareerConsultationReply({
           history: historyForAgent,
           currentMessage: message,
           userType: effectiveUserType || 'high_school',
-          profile: state.profile || bodyProfile || null,
+          profile: sessionProfileForLLM,
+          language: userLanguage,
           careerScores: Array.isArray(recommendations)
             ? Object.fromEntries(recommendations.map((r) => [r.career_name, Number(r.match_score || 0)]))
             : {}
@@ -476,24 +641,30 @@ router.post('/message', requireAuth, async (req, res) => {
 
         const aiReply = consultationReply || await llmScorer.generateAgentChatReply({
           history: historyForAgent,
-          currentMessage: message
+          currentMessage: message,
+          language: userLanguage
         });
 
         if (aiReply && aiReply.bot_reply) {
-          // Nếu user hỏi trong khi vẫn còn câu hỏi AI đang chờ trả lời,
-          // AI phải trả lời xong rồi hỏi lại CHÍNH câu hỏi đang chờ đó.
+          const cleanedAiReplyExtract = extractInlineSuggestedQuestions(aiReply.bot_reply);
+          const cleanedAiReply = cleanedAiReplyExtract.text || aiReply.bot_reply;
+          const aiReplySuggestions = Array.from(new Set([
+            ...(Array.isArray(aiReply.suggested_questions) ? aiReply.suggested_questions : []),
+            ...(Array.isArray(aiReply.options) ? aiReply.options : []),
+            ...cleanedAiReplyExtract.questions
+          ]));
           if (hasPendingQuestion && state.lastQuestionText && !userAnsweredPending) {
-            botReply = `${aiReply.bot_reply}\n\nĐể tiếp tục tư vấn, mình nhắc lại câu hỏi trước đó: ${state.lastQuestionText}`;
+            botReply = `${cleanedAiReply}\n\n${reminderPrefix(userLanguage)}${state.lastQuestionText}`;
             nextNode = state.lastQuestionId || 'ai_chat';
             suggestionMode = 'answer';
-            suggestedQuestions = pickSuggestedQuestions(state.lastQuestionOptions, suggestionMode);
+            suggestedQuestions = mergeSuggestionLists(state.lastQuestionOptions, aiReplySuggestions, state.lastQuestionText);
           } else {
-            // Nếu chưa có câu hỏi nào đang chờ, AI trả lời và đặt câu hỏi tiếp theo.
             const aiQuestion = await llmScorer.generateCareerQuestion({
               userType: effectiveUserType || 'high_school',
-              profile: state.profile || bodyProfile || null,
+              profile: sessionProfileForLLM,
               memoryAnswers: allAnswers,
-              intent: { id: 'ai_chat', type: 'free_text' }
+              intent: { id: 'ai_chat', type: 'free_text' },
+              language: userLanguage
             });
 
             const questionPrefix = state.refinementMode ? 'ai_refine_' : 'ai_question_';
@@ -502,49 +673,55 @@ router.post('/message', requireAuth, async (req, res) => {
             if (aiQuestion && aiQuestion.question) {
               const conversationalQuestion = makeConversationalQuestion(
                 aiQuestion.question,
-                aiQuestionCount + refinementQuestionCount
+                aiQuestionCount + refinementQuestionCount,
+                userLanguage
               );
               state.lastQuestionId = `${questionPrefix}${nextQuestionIndex}`;
               state.lastQuestionText = conversationalQuestion;
               state.lastQuestionOptions = Array.isArray(aiQuestion.options) ? aiQuestion.options : [];
-              botReply = `${aiReply.bot_reply}\n\n${conversationalQuestion}`;
+              botReply = `${cleanedAiReply}\n\n${conversationalQuestion}`;
               nextNode = 'ai_chat';
               suggestionMode = 'answer';
-              suggestedQuestions = pickSuggestedQuestions(aiQuestion.options, suggestionMode);
+              suggestedQuestions = mergeSuggestionLists(
+                aiQuestion.options,
+                [...aiReplySuggestions, ...(aiQuestion.followUps || [])],
+                conversationalQuestion
+              );
               if (state.refinementMode) {
                 state.refinementQuestionsAsked = Number(state.refinementQuestionsAsked || 0) + 1;
               }
             } else {
-              // fallback: trả lời được nhưng chưa tạo được câu hỏi tiếp
-              botReply = aiReply.bot_reply;
+              botReply = cleanedAiReply;
               nextNode = 'ai_answer';
               state.lastQuestionId = 'ai_answer';
-              state.lastQuestionText = aiReply.bot_reply;
+              state.lastQuestionText = cleanedAiReply;
               state.lastQuestionOptions = [];
               suggestionMode = 'question';
-              const suggestionPool = Array.isArray(aiReply.suggested_questions)
-                ? aiReply.suggested_questions
-                : Array.isArray(aiReply.options)
-                  ? aiReply.options
-                  : [];
-              suggestedQuestions = pickSuggestedQuestions(suggestionPool, suggestionMode);
+              suggestedQuestions = mergeSuggestionItems(aiReplySuggestions, cleanedAiReply);
             }
           }
         }
       }
 
       if (!botReply) {
-        const aiQuestion = await llmScorer.generateCareerQuestion({
+        const askAiQuestion = () => llmScorer.generateCareerQuestion({
           userType: effectiveUserType || 'high_school',
-          profile: state.profile || bodyProfile || null,
+          profile: sessionProfileForLLM,
           memoryAnswers: allAnswers,
-          intent: { id: 'ai_chat', type: 'free_text' }
+          intent: { id: 'ai_chat', type: 'free_text' },
+          language: userLanguage
         });
+        // LLM thỉnh thoảng trả null (timeout/parse/validation): thử lại một lần trước khi fallback.
+        let aiQuestion = await askAiQuestion();
+        if (!aiQuestion || !aiQuestion.question) {
+          aiQuestion = await askAiQuestion();
+        }
 
         if (aiQuestion && aiQuestion.question) {
           const conversationalQuestion = makeConversationalQuestion(
             aiQuestion.question,
-            aiQuestionCount + refinementQuestionCount
+            aiQuestionCount + refinementQuestionCount,
+            userLanguage
           );
           const questionPrefix = state.refinementMode ? 'ai_refine_' : 'ai_question_';
           const nextQuestionIndex = (state.refinementMode ? refinementQuestionCount : aiQuestionCount) + 1;
@@ -554,29 +731,33 @@ router.post('/message', requireAuth, async (req, res) => {
           botReply = conversationalQuestion;
           nextNode = 'ai_chat';
           suggestionMode = 'answer';
-          suggestedQuestions = pickSuggestedQuestions(aiQuestion.options, suggestionMode);
+          suggestedQuestions = mergeSuggestionLists(aiQuestion.options, aiQuestion.followUps || [], conversationalQuestion);
           if (state.refinementMode) {
             state.refinementQuestionsAsked = Number(state.refinementQuestionsAsked || 0) + 1;
           }
         } else {
-          botReply = 'Cảm ơn bạn đã chia sẻ. Mình đang phân tích thông tin để đưa ra gợi ý phù hợp nhất. Vui lòng đợi một chút và nhắn hỏi lại sau ít phút để nhận được phân tích.';
-          nextNode = 'ai_chat';
-          suggestionMode = 'question';
-          suggestedQuestions = pickSuggestedQuestions([], suggestionMode);
+          applyFallbackQuestion();
         }
       }
     }
 
-    botReply = stripInlineSuggestionText(botReply);
+    const inlineExtract = extractInlineSuggestedQuestions(botReply);
+    botReply = inlineExtract.text || stripInlineSuggestionText(botReply);
     suggestionMode = nextNode === 'ai_chat' ? 'answer' : 'question';
-    suggestedQuestions = pickSuggestedQuestions(suggestedQuestions, suggestionMode);
+    const mergedSuggestions = Array.from(new Set([
+      ...(Array.isArray(suggestedQuestions) ? suggestedQuestions : []),
+      ...inlineExtract.questions
+    ]));
+    // Trộn gợi ý trả lời + câu hỏi hỏi ngược chatbot; loại câu phỏng vấn của bot và
+    // câu bot vừa hỏi. Không còn fallback cộng mọi thứ khi danh sách lọc rỗng.
+    suggestedQuestions = mergeSuggestionItems(mergedSuggestions, botReply);
     const suggestedQuestion = suggestedQuestions[0] || '';
 
     if (userId) {
       await saveMessage(convId, userId, 'bot', botReply, nextNode);
       await saveConversationState(convId, userId, state);
-      if (completed && Array.isArray(recommendations)) {
-        await saveRecommendations(convId, userId, recommendations);
+      if (Array.isArray(allScores) && allScores.length) {
+        await saveRecommendations(convId, userId, allScores);
       }
     }
 
@@ -587,12 +768,13 @@ router.post('/message', requireAuth, async (req, res) => {
         options: suggestedQuestions,
         suggested_questions: suggestedQuestions,
         suggested_question: suggestedQuestion,
-        suggestion_type: suggestionMode,
+        suggestion_type: computeSuggestionType(suggestedQuestions),
         user_type: effectiveUserType,
         turn_intent: resolvedIntent,
         next_node: nextNode,
         conversation_id: convId,
         recommendations: recommendations || undefined,
+        scored_careers_count: allScores.length,
         completed,
         ai_question_count: aiQuestionCount,
         refinement_question_count: refinementQuestionCount,
@@ -611,33 +793,56 @@ router.post('/message', requireAuth, async (req, res) => {
 router.get('/history/:userId', requireAuth, async (req, res) => {
   const { userId } = req.params;
   console.log('[CHAT DEBUG] /history/:userId - userId:', userId, 'req.user.user_id:', req.user.user_id);
-  
+
   if (req.user.user_type !== 'admin' && String(req.user.user_id) !== String(userId)) {
     console.log('[CHAT DEBUG] /history - Forbidden: user_id mismatch');
     return res.status(403).json({ success: false, error: 'Forbidden' });
   }
-  
-  const query = `
-    SELECT m.conversation_id,
-           COALESCE(c.title, m.conversation_id) as title,
-           MIN(m.created_at) as created_at,
-           COUNT(*) as message_count,
-           COALESCE(MAX(c.updated_at), MAX(m.created_at)) as updated_at
-    FROM chat_messages m
-    LEFT JOIN conversations c ON c.id = m.conversation_id
-    WHERE m.user_id = ?
-    GROUP BY m.conversation_id
-    ORDER BY updated_at DESC
-  `;
-  
-  global.db.all(query, [userId], (err, rows) => {
-    if (err) {
-      console.log('[CHAT DEBUG] /history ERROR:', err);
-      return res.status(500).json({ success: false, error: err.message });
-    }
-    console.log('[CHAT DEBUG] /history SUCCESS - rows:', rows?.length || 0, 'data:', rows);
-    res.json({ success: true, data: rows });
-  });
+
+  try {
+    const db = await getDb();
+    const rows = await db.collection(COLLECTIONS.chatMessages).aggregate([
+      { $match: { user_id: String(userId) } },
+      {
+        $group: {
+          _id: '$conversation_id',
+          created_at: { $min: '$created_at' },
+          last_message_at: { $max: '$created_at' },
+          message_count: { $sum: 1 }
+        }
+      },
+      {
+        $lookup: {
+          from: COLLECTIONS.conversations,
+          localField: '_id',
+          foreignField: 'conversation_id',
+          as: '_conversation'
+        }
+      },
+      { $sort: { updated_at: -1, last_message_at: -1 } }
+    ]).toArray();
+
+    const data = rows.map((row) => {
+      const conversation = Array.isArray(row._conversation) ? row._conversation[0] : null;
+      const createdAt = row.created_at ? new Date(row.created_at) : new Date();
+      const lastMessageAt = row.last_message_at ? new Date(row.last_message_at) : createdAt;
+      const convUpdatedAt = conversation?.updated_at ? new Date(conversation.updated_at) : lastMessageAt;
+      return {
+        conversation_id: row._id,
+        title: conversation?.title || row._id,
+        created_at: createdAt.toISOString(),
+        message_count: row.message_count,
+        updated_at: (convUpdatedAt > lastMessageAt ? convUpdatedAt : lastMessageAt).toISOString()
+      };
+    });
+    data.sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at));
+
+    console.log('[CHAT DEBUG] /history SUCCESS - rows:', data.length, 'data:', data);
+    res.json({ success: true, data });
+  } catch (err) {
+    console.log('[CHAT DEBUG] /history ERROR:', err);
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 router.put('/conversation/:conversationId', requireAuth, async (req, res) => {
@@ -650,50 +855,46 @@ router.put('/conversation/:conversationId', requireAuth, async (req, res) => {
   const isAdmin = req.user.user_type === 'admin';
   const userId = req.user.user_id;
 
-  const row = await new Promise((resolve) => {
-    global.db.get('SELECT id, user_id FROM conversations WHERE id = ?', [conversationId], (err, r) => {
-      if (err) return resolve(null);
-      resolve(r || null);
-    });
-  });
+  try {
+    const db = await getDb();
+    const conversations = db.collection(COLLECTIONS.conversations);
+    const row = await conversations.findOne({ conversation_id: conversationId });
 
-  if (row) {
-    if (!isAdmin && String(row.user_id) !== String(userId)) {
+    if (row) {
+      if (!isAdmin && String(row.user_id) !== String(userId)) {
+        return res.status(403).json({ success: false, error: 'Forbidden' });
+      }
+      await conversations.updateOne(
+        { conversation_id: conversationId },
+        { $set: { title, updated_at: new Date() } }
+      );
+      return res.json({ success: true, data: { updated: true, title } });
+    }
+
+    const owner = await db.collection(COLLECTIONS.chatMessages).findOne(
+      { conversation_id: conversationId },
+      { projection: { user_id: 1 } }
+    );
+
+    if (!owner) {
+      return res.status(404).json({ success: false, error: 'Không tìm thấy cuộc trò chuyện' });
+    }
+    if (!isAdmin && String(owner.user_id) !== String(userId)) {
       return res.status(403).json({ success: false, error: 'Forbidden' });
     }
-    global.db.run(
-      "UPDATE conversations SET title = ?, updated_at = datetime('now') WHERE id = ?",
-      [title, conversationId],
-      (err) => {
-        if (err) return res.status(500).json({ success: false, error: err.message });
-        res.json({ success: true, data: { updated: true, title } });
-      }
-    );
-    return;
-  }
 
-  const owner = await new Promise((resolve) => {
-    global.db.get('SELECT user_id FROM chat_messages WHERE conversation_id = ? LIMIT 1', [conversationId], (err, r) => {
-      if (err) return resolve(null);
-      resolve(r || null);
+    const now = new Date();
+    await conversations.insertOne({
+      conversation_id: conversationId,
+      user_id: String(owner.user_id),
+      title,
+      created_at: now,
+      updated_at: now
     });
-  });
-
-  if (!owner) {
-    return res.status(404).json({ success: false, error: 'Không tìm thấy cuộc trò chuyện' });
+    res.json({ success: true, data: { created: true, title } });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
   }
-  if (!isAdmin && String(owner.user_id) !== String(userId)) {
-    return res.status(403).json({ success: false, error: 'Forbidden' });
-  }
-
-  global.db.run(
-    'INSERT INTO conversations (id, user_id, title) VALUES (?, ?, ?)',
-    [conversationId, owner.user_id, title],
-    (err) => {
-      if (err) return res.status(500).json({ success: false, error: err.message });
-      res.json({ success: true, data: { created: true, title } });
-    }
-  );
 });
 
 router.delete('/history/:userId', requireAuth, async (req, res) => {
@@ -701,18 +902,16 @@ router.delete('/history/:userId', requireAuth, async (req, res) => {
   if (req.user.user_type !== 'admin' && String(req.user.user_id) !== String(userId)) {
     return res.status(403).json({ success: false, error: 'Forbidden' });
   }
-  const delMessages = 'DELETE FROM chat_messages WHERE user_id = ?';
-  const delRecs = 'DELETE FROM recommendations WHERE user_id = ?';
-  const delState = 'DELETE FROM conversation_state WHERE user_id = ?';
-  const delConversations = 'DELETE FROM conversations WHERE user_id = ?';
   try {
-    await runDb(delMessages, [userId]);
-    await runDb(delRecs, [userId]);
-    await runDb(delState, [userId]);
-    await runDb(delConversations, [userId]);
+    const db = await getDb();
+    const filter = { user_id: String(userId) };
+    await db.collection(COLLECTIONS.chatMessages).deleteMany(filter);
+    await db.collection(COLLECTIONS.recommendations).deleteMany(filter);
+    await db.collection(COLLECTIONS.conversationState).deleteMany(filter);
+    await db.collection(COLLECTIONS.conversations).deleteMany(filter);
 
     try {
-      await deleteMirroredUserHistory({ appUserId: Number(userId) || userId });
+      await deleteMirroredUserHistory({ appUserId: String(userId) });
     } catch (mirrorError) {
       console.warn('[CHAT DEBUG] deleteMirroredUserHistory warning:', mirrorError.message);
     }
@@ -723,93 +922,109 @@ router.delete('/history/:userId', requireAuth, async (req, res) => {
   }
 });
 
-router.get('/messages/:conversationId', requireAuth, (req, res) => {
+router.get('/messages/:conversationId', requireAuth, async (req, res) => {
   const { conversationId } = req.params;
   const isAdmin = req.user.user_type === 'admin';
-  const query = isAdmin
-    ? 'SELECT * FROM chat_messages WHERE conversation_id = ? ORDER BY created_at ASC'
-    : 'SELECT * FROM chat_messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at ASC';
-  const params = isAdmin ? [conversationId] : [conversationId, req.user.user_id];
-  global.db.all(query, params, (err, rows) => {
-    if (err) return res.status(500).json({ success: false, error: err.message });
-    res.json({ success: true, data: rows });
-  });
+  try {
+    const db = await getDb();
+    const filter = isAdmin
+      ? { conversation_id: conversationId }
+      : { conversation_id: conversationId, user_id: String(req.user.user_id) };
+    const rows = await db.collection(COLLECTIONS.chatMessages)
+      .find(filter)
+      .sort({ created_at: 1 })
+      .toArray();
+    res.json({ success: true, data: rows.map(serializeMessage) });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
-router.get('/recommendations/:conversationId', requireAuth, (req, res) => {
+router.get('/recommendations/:conversationId', requireAuth, async (req, res) => {
   const { conversationId } = req.params;
   const isAdmin = req.user.user_type === 'admin';
-  const ownerQuery = 'SELECT user_id FROM chat_messages WHERE conversation_id = ? LIMIT 1';
-  global.db.get(ownerQuery, [conversationId], (err, row) => {
-    if (err) return res.status(500).json({ success: false, error: err.message });
+  try {
+    const db = await getDb();
+    const row = await db.collection(COLLECTIONS.chatMessages).findOne(
+      { conversation_id: conversationId },
+      { projection: { user_id: 1 } }
+    );
     if (!row) return res.json({ success: true, data: [] });
     if (!isAdmin && String(row.user_id) !== String(req.user.user_id)) {
       return res.status(403).json({ success: false, error: 'Forbidden' });
     }
-    const recQuery = `
-      SELECT career_name, match_score, reasons, learning_path
-      FROM recommendations
-      WHERE conversation_id = ?
-      ORDER BY match_score DESC
-    `;
-    global.db.all(recQuery, [conversationId], (err2, rows) => {
-      if (err2) return res.status(500).json({ success: false, error: err2.message });
-      const mapped = (rows || []).map((r) => ({
-        ...r,
-        reasons: safeParse(r.reasons, [])
-      }));
-      const data = normalizeRecommendationsWithProbability(mapped);
-      res.json({ success: true, data });
-    });
-  });
+    const rows = await db.collection(COLLECTIONS.recommendations)
+      .find({ conversation_id: conversationId })
+      .sort({ match_score: -1 })
+      .limit(50)
+      .toArray();
+    const mapped = rows.map((r) => ({
+      career_name: r.career_name,
+      match_score: r.match_score,
+      reasons: asArray(r.reasons),
+      learning_path: r.learning_path || null
+    }));
+    const data = normalizeRecommendationsWithProbability(selectDisplayRecommendations(mapped));
+    res.json({ success: true, data });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
-router.delete('/conversation/:conversationId', requireAuth, (req, res) => {
+router.delete('/conversation/:conversationId', requireAuth, async (req, res) => {
   const { conversationId } = req.params;
   const isAdmin = req.user.user_type === 'admin';
 
-  const getOwnerQuery = 'SELECT user_id FROM chat_messages WHERE conversation_id = ? LIMIT 1';
-  global.db.get(getOwnerQuery, [conversationId], (err, row) => {
-    if (err) return res.status(500).json({ success: false, error: err.message });
+  try {
+    const db = await getDb();
+    const row = await db.collection(COLLECTIONS.chatMessages).findOne(
+      { conversation_id: conversationId },
+      { projection: { user_id: 1 } }
+    );
     if (!row) return res.json({ success: true, data: { deleted: false } });
     if (!isAdmin && String(row.user_id) !== String(req.user.user_id)) {
       return res.status(403).json({ success: false, error: 'Forbidden' });
     }
 
-    const deleteMessages = 'DELETE FROM chat_messages WHERE conversation_id = ?';
-    const deleteRecs = 'DELETE FROM recommendations WHERE conversation_id = ?';
-    const deleteState = 'DELETE FROM conversation_state WHERE conversation_id = ?';
-    const deleteConv = 'DELETE FROM conversations WHERE id = ?';
+    await db.collection(COLLECTIONS.chatMessages).deleteMany({ conversation_id: conversationId });
+    await db.collection(COLLECTIONS.recommendations).deleteMany({ conversation_id: conversationId });
+    await db.collection(COLLECTIONS.conversationState).deleteMany({ conversation_id: conversationId });
+    await db.collection(COLLECTIONS.conversations).deleteMany({ conversation_id: conversationId });
 
-    (async () => {
-      try {
-        await runDb(deleteMessages, [conversationId]);
-        await runDb(deleteRecs, [conversationId]);
-        await runDb(deleteState, [conversationId]);
-        await runDb(deleteConv, [conversationId]);
+    try {
+      await deleteMirroredConversationData({
+        appUserId: row?.user_id || null,
+        conversationId
+      });
+    } catch (mirrorError) {
+      console.warn('[CHAT DEBUG] deleteMirroredConversationData warning:', mirrorError.message);
+    }
 
-        try {
-          await deleteMirroredConversationData({
-            appUserId: row?.user_id || null,
-            conversationId
-          });
-        } catch (mirrorError) {
-          console.warn('[CHAT DEBUG] deleteMirroredConversationData warning:', mirrorError.message);
-        }
-
-        return res.json({ success: true, data: { deleted: true } });
-      } catch (err2) {
-        return res.status(500).json({ success: false, error: err2.message });
-      }
-    })();
-  });
+    return res.json({ success: true, data: { deleted: true } });
+  } catch (err2) {
+    return res.status(500).json({ success: false, error: err2.message });
+  }
 });
 
 async function saveMessage(convId, userId, sender, message, nodeId) {
   console.log('[CHAT DEBUG] saveMessage called - convId:', convId, 'userId:', userId, 'sender:', sender, 'nodeId:', nodeId);
-  
-  if (!global.db) {
-    console.log('[CHAT DEBUG] saveMessage - No database, using memory');
+
+  let insertedId;
+  try {
+    const db = await getDb();
+    const result = await db.collection(COLLECTIONS.chatMessages).insertOne({
+      conversation_id: convId,
+      user_id: String(userId),
+      sender,
+      message,
+      node_id: nodeId || null,
+      created_at: new Date()
+    });
+    insertedId = String(result.insertedId);
+    console.log('[CHAT DEBUG] saveMessage SUCCESS - messageId:', insertedId);
+  } catch (error) {
+    console.log('[CHAT DEBUG] saveMessage ERROR:', error);
+    console.log('[CHAT DEBUG] saveMessage - falling back to memory');
     MEMORY_MESSAGES.push({
       conversation_id: convId,
       user_id: userId,
@@ -818,38 +1033,23 @@ async function saveMessage(convId, userId, sender, message, nodeId) {
       node_id: nodeId,
       created_at: new Date().toISOString()
     });
-    return;
+    return null;
   }
 
-  return new Promise((resolve, reject) => {
-    const query = `INSERT INTO chat_messages (conversation_id, user_id, sender, message, node_id)
-                   VALUES (?, ?, ?, ?, ?)`;
-    global.db.run(query, [convId, userId, sender, message, nodeId], function (err) {
-      if (err) {
-        console.log('[CHAT DEBUG] saveMessage ERROR:', err);
-        reject(err);
-      } else {
-        console.log('[CHAT DEBUG] saveMessage SUCCESS - messageId:', this.lastID);
-        const insertedId = this.lastID;
-        resolve(insertedId);
-      }
+  try {
+    await mirrorChatMessage({
+      appUserId: userId,
+      conversationId: convId,
+      messageId: insertedId,
+      sender,
+      message,
+      nodeId,
+      createdAt: new Date().toISOString()
     });
-  }).then(async (messageId) => {
-    try {
-      await mirrorChatMessage({
-        appUserId: userId,
-        conversationId: convId,
-        messageId,
-        sender,
-        message,
-        nodeId,
-        createdAt: new Date().toISOString()
-      });
-    } catch (mirrorError) {
-      console.warn('[CHAT DEBUG] mirrorChatMessage warning:', mirrorError.message);
-    }
-    return messageId;
-  });
+  } catch (mirrorError) {
+    console.warn('[CHAT DEBUG] mirrorChatMessage warning:', mirrorError.message);
+  }
+  return insertedId;
 }
 
 function deriveTitleFromMessage(message) {
@@ -861,50 +1061,40 @@ function deriveTitleFromMessage(message) {
 }
 
 async function ensureConversation(convId, userId, message) {
-  if (!global.db) return;
-  const defaultTitle = `Cuộc trò chuyện ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`;
-  const titleFromMessage = deriveTitleFromMessage(message);
-  const existing = await new Promise((resolve) => {
-    global.db.get('SELECT id, title FROM conversations WHERE id = ?', [convId], (err, row) => {
-      if (err) return resolve(null);
-      resolve(row || null);
-    });
-  });
-  if (!existing) {
-    return new Promise((resolve, reject) => {
-      global.db.run(
-        'INSERT INTO conversations (id, user_id, title) VALUES (?, ?, ?)',
-        [convId, userId, titleFromMessage || defaultTitle],
-        (err) => (err ? reject(err) : resolve())
-      );
-    });
-  }
-
-  await new Promise((resolve, reject) => {
-    global.db.run(
-      "UPDATE conversations SET updated_at = datetime('now') WHERE id = ?",
-      [convId],
-      (err) => (err ? reject(err) : resolve())
-    );
-  });
-
-  if (titleFromMessage && existing.title && existing.title.startsWith('Cuộc trò chuyện')) {
-    const count = await new Promise((resolve) => {
-      global.db.get(
-        'SELECT COUNT(*) as count FROM chat_messages WHERE conversation_id = ?',
-        [convId],
-        (err, row) => resolve(row?.count || 0)
-      );
-    });
-    if (count <= 1) {
-      await new Promise((resolve, reject) => {
-        global.db.run(
-          "UPDATE conversations SET title = ?, updated_at = datetime('now') WHERE id = ?",
-          [titleFromMessage, convId],
-          (err) => (err ? reject(err) : resolve())
-        );
+  try {
+    const db = await getDb();
+    const conversations = db.collection(COLLECTIONS.conversations);
+    const defaultTitle = `Cuộc trò chuyện ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`;
+    const titleFromMessage = deriveTitleFromMessage(message);
+    const existing = await conversations.findOne({ conversation_id: convId });
+    const now = new Date();
+    if (!existing) {
+      await conversations.insertOne({
+        conversation_id: convId,
+        user_id: String(userId),
+        title: titleFromMessage || defaultTitle,
+        created_at: now,
+        updated_at: now
       });
+      return;
     }
+
+    await conversations.updateOne(
+      { conversation_id: convId },
+      { $set: { updated_at: now } }
+    );
+
+    if (titleFromMessage && existing.title && existing.title.startsWith('Cuộc trò chuyện')) {
+      const count = await db.collection(COLLECTIONS.chatMessages).countDocuments({ conversation_id: convId });
+      if (count <= 1) {
+        await conversations.updateOne(
+          { conversation_id: convId },
+          { $set: { title: titleFromMessage, updated_at: now } }
+        );
+      }
+    }
+  } catch {
+    // conversation persistence is best-effort
   }
 }
 
@@ -912,51 +1102,139 @@ async function getProfile(userId) {
   if (!userId) {
     return { skills: '[]', interests: '[]', education_level: 'high_school' };
   }
-  if (!global.db) {
+  try {
+    const db = await getDb();
+    const row = await db.collection(COLLECTIONS.profiles).findOne({ user_id: String(userId) });
+    if (!row) return { skills: '[]', interests: '[]', education_level: 'high_school' };
+    return {
+      ...row,
+      skills: JSON.stringify(asArray(row.skills)),
+      interests: JSON.stringify(asArray(row.interests))
+    };
+  } catch {
     return { skills: JSON.stringify(['coding']), interests: JSON.stringify(['technology']), education_level: 'high_school' };
   }
-
-  return new Promise((resolve, reject) => {
-    global.db.get('SELECT * FROM profiles WHERE user_id = ?', [userId], (err, row) => {
-      if (err) reject(err);
-      else resolve(row || { skills: '[]', interests: '[]', education_level: 'high_school' });
-    });
-  });
 }
 
 async function saveRecommendations(convId, userId, recommendations) {
-  if (!global.db || !Array.isArray(recommendations)) return;
-  await new Promise((resolve, reject) => {
-    global.db.run('DELETE FROM recommendations WHERE conversation_id = ?', [convId], (err) => {
-      if (err) reject(err);
-      else resolve();
-    });
-  });
-  const query = `INSERT INTO recommendations (conversation_id, user_id, career_name, match_score, reasons, learning_path)
-                 VALUES (?, ?, ?, ?, ?, ?)`;
+  if (!Array.isArray(recommendations)) return;
+  const db = await getDb();
+  const collection = db.collection(COLLECTIONS.recommendations);
+
+  const incoming = new Map();
   for (const rec of recommendations) {
-    if (Number(rec.match_score || 0) <= 0) continue;
-    await new Promise((resolve, reject) => {
-      global.db.run(
-        query,
-        [
-          convId,
-          userId,
-          rec.career_name,
-          rec.match_score,
-          JSON.stringify(rec.reasons || []),
-          rec.learning_path || null
-        ],
-        (err) => (err ? reject(err) : resolve())
-      );
+    const careerName = String(rec?.career_name || '').trim();
+    const matchScore = Number(rec?.match_score || 0);
+    if (!careerName || !(matchScore > 0)) continue;
+    incoming.set(careerName, {
+      career_name: careerName,
+      match_score: matchScore,
+      probability: Number(rec?.probability || 0),
+      reasons: asArray(rec.reasons),
+      learning_path: rec.learning_path || null
     });
   }
 
+  const existingRows = await collection
+    .find({ conversation_id: convId }, { projection: { career_name: 1, match_score: 1 } })
+    .toArray();
+  const existingByName = new Map();
+  for (const row of existingRows) {
+    const name = String(row?.career_name || '').trim();
+    if (name) existingByName.set(name, row);
+  }
+
+  const now = new Date();
+  if (existingRows.length === 0 && incoming.size > 0) {
+    const docs = Array.from(incoming.values()).map((rec) => ({
+      conversation_id: convId,
+      user_id: String(userId),
+      career_name: rec.career_name,
+      match_score: rec.match_score,
+      reasons: rec.reasons,
+      learning_path: rec.learning_path,
+      created_at: now,
+      updated_at: now
+    }));
+    const insertBatches = [];
+    for (let i = 0; i < docs.length; i += 2000) {
+      insertBatches.push(collection.insertMany(docs.slice(i, i + 2000), { ordered: false }));
+    }
+    try {
+      await Promise.all(insertBatches);
+    } catch (insertError) {
+      console.warn('[CHAT DEBUG] fast-path insert failed, falling back to upserts:', insertError.message);
+      await collection.bulkWrite(
+        docs.map((doc) => ({
+          updateOne: {
+            filter: { conversation_id: convId, career_name: doc.career_name },
+            update: { $set: doc, $setOnInsert: { created_at: now } },
+            upsert: true
+          }
+        })),
+        { ordered: false }
+      );
+    }
+  } else {
+  const insertDocs = [];
+  const ops = [];
+  for (const rec of incoming.values()) {
+    const prev = existingByName.get(rec.career_name);
+    if (!prev) {
+      insertDocs.push({
+        conversation_id: convId,
+        user_id: String(userId),
+        career_name: rec.career_name,
+        match_score: rec.match_score,
+        reasons: rec.reasons,
+        learning_path: rec.learning_path,
+        created_at: now,
+        updated_at: now
+      });
+    } else if (Number(prev.match_score || 0) !== rec.match_score) {
+      ops.push({
+        updateOne: {
+          filter: { conversation_id: convId, career_name: rec.career_name },
+          update: {
+            $set: {
+              conversation_id: convId,
+              user_id: String(userId),
+              career_name: rec.career_name,
+              match_score: rec.match_score,
+              reasons: rec.reasons,
+              learning_path: rec.learning_path,
+              updated_at: now
+            }
+          },
+          upsert: false
+        }
+      });
+    }
+  }
+
+  const removedNames = Array.from(existingByName.keys()).filter((name) => !incoming.has(name));
+
+  const tasks = [];
+  for (let i = 0; i < insertDocs.length; i += 2000) {
+    tasks.push(collection.insertMany(insertDocs.slice(i, i + 2000), { ordered: false }));
+  }
+  for (let i = 0; i < ops.length; i += 2000) {
+    tasks.push(collection.bulkWrite(ops.slice(i, i + 2000), { ordered: false }));
+  }
+  if (removedNames.length) {
+    tasks.push(collection.deleteMany({ conversation_id: convId, career_name: { $in: removedNames } }));
+  }
+  await Promise.all(tasks);
+  }
+
   try {
+    const topTen = Array.from(incoming.values())
+      .sort((a, b) => b.match_score - a.match_score)
+      .slice(0, 10);
     await mirrorCareerProbabilities({
       appUserId: userId,
       conversationId: convId,
-      recommendations
+      recommendations: topTen
     });
   } catch (mirrorError) {
     console.warn('[CHAT DEBUG] mirrorCareerProbabilities warning:', mirrorError.message);
@@ -964,14 +1242,17 @@ async function saveRecommendations(convId, userId, recommendations) {
 }
 
 async function logEvent(eventType, userId, metadata) {
-  if (!global.db) return;
-  const query = `INSERT INTO analytics (event_type, user_id, metadata) VALUES (?, ?, ?)`;
-  return new Promise((resolve, reject) => {
-    global.db.run(query, [eventType, userId, JSON.stringify(metadata || {})], (err) => {
-      if (err) reject(err);
-      else resolve();
+  try {
+    const db = await getDb();
+    await db.collection(COLLECTIONS.analytics).insertOne({
+      event_type: eventType,
+      user_id: userId ? String(userId) : null,
+      metadata: metadata || {},
+      created_at: new Date()
     });
-  });
+  } catch {
+    // analytics is best-effort
+  }
 }
 
 function shouldAskMore(recommendations, state) {

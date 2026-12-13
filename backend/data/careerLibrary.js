@@ -274,6 +274,78 @@ const CAREER_LIBRARY = {
  * Build career records from CAREER_LIBRARY only
  * Simplified to keep only general careers (~250 total)
  */
+/**
+ * Suy luận kỹ năng yêu cầu từ tên nghề (theo tinh thần O*NET: nghề nghiệp được xác định
+ * bởi danh sách kỹ năng cốt lõi tương ứng tên gọi). Dùng cho mọi nghề trong catalog
+ * để required_skills phản ánh đúng bản chất nghề thay vì mẫu kỹ năng theo category.
+ * Trả về tối đa 4 kỹ năng chuẩn hoá; rỗng nếu không nhận diện được.
+ */
+const CAREER_SKILL_RULES = [
+  [/\b(software|developer|programmer|frontend|backend|full stack|devops|embedded software|web developer|mobile developer|game developer)\b/, ['coding', 'problem_solving']],
+  [/\b(data analyst|business intelligence|bi developer|analytics engineer)\b/, ['sql', 'analysis', 'python']],
+  [/\b(data engineer)\b/, ['sql', 'python', 'coding']],
+  [/\b(data scientist|machine learning|artificial intelligence|deep learning|ai engineer)\b/, ['coding', 'python', 'statistics', 'math']],
+  [/\b(data)\b/, ['analysis', 'sql']],
+  [/\b(cybersecurity|security engineer|penetration|an ninh mang)\b/, ['coding', 'problem_solving', 'analysis']],
+  [/\b(qa engineer|tester|test engineer|kiem thu)\b/, ['coding', 'quality', 'problem_solving']],
+  [/chef|cook|culinary|dau bep|bep truong/, ['cooking', 'hands_on', 'service']],
+  [/\b(teacher|giao vien|gia su|tutor|giang vien|lecturer|educator|instructor|professor)\b/, ['teaching', 'communication', 'training']],
+  [/\b(trainer|coach|huan luyen)\b/, ['training', 'discipline', 'communication']],
+  [/\b(nurse|dieu duong|y ta|bac si|doctor|physician|pharmacist|duoc si|dentist|nha khoa|therapist|medical|caregiver|ho ly|veterinarian|thu y)\b/, ['care', 'medical', 'communication']],
+  [/\b(designer|thiet ke|graphic|illustrator|ui ux|ux designer|ui designer)\b/, ['design', 'creativity']],
+  [/\b(architect|kien truc)\b/, ['design', 'math', 'planning']],
+  [/\b(marketing|seo|content|copywriter|brand|social media|media planner|advertising|quang cao|truyen thong|pr specialist)\b/, ['communication', 'creativity', 'writing']],
+  [/\b(sales|ban hang|telesales|kinh doanh)\b/, ['sales', 'negotiation', 'communication']],
+  [/\b(accountant|ke toan|auditor|kiem toan|thue)\b/, ['finance', 'analysis', 'math']],
+  [/\b(financial|tai chinh|banker|ngan hang|investment|dau tu|insurance|bao hiem|actuary|treasury|credit analyst)\b/, ['finance', 'analysis', 'math']],
+  [/\b(human resources|hr specialist|nhan su|recruiter|tuyen dung)\b/, ['communication', 'management', 'training']],
+  [/\b(manager|quan ly|director|truong phong|giam doc)\b/, ['management', 'operations', 'communication']],
+  [/\b(administrator|hanh chinh|secretary|thu ky|clerk|van phong|tro ly)\b/, ['organization', 'documentation', 'communication']],
+  [/\b(analyst|phan tich)\b/, ['analysis', 'sql']],
+  [/biolog/, ['biology', 'research', 'lab']],
+  [/chemist/, ['lab', 'research', 'analysis']],
+  [/physicist/, ['physics', 'research', 'math']],
+  [/\b(engineer|ky su)\b/, ['problem_solving', 'math']],
+  [/\b(scientist|researcher|nghien cuu|research)\b/, ['research', 'analysis']],
+  [/\b(writer|nha bao|phong vien|journalist|editor|bien tap)\b/, ['writing', 'communication', 'editing']],
+  [/\b(lawyer|luat su|attorney|legal|phap ly|judge|tham phan)\b/, ['policy', 'writing', 'communication']],
+  [/\b(driver|lai xe|tai xe|van tai|transport)\b/, ['navigation', 'operations']],
+  [/\b(construction|xay dung|builder)\b/, ['planning', 'safety', 'execution']],
+  [/\b(electric|dien tu|electronic)\b/, ['physics', 'math', 'hands_on']],
+  [/\b(mechanic|co khi|sua chua|repair|technician|ky thuat vien)\b/, ['hands_on', 'problem_solving', 'precision']],
+  [/\b(farmer|nong dan|nong nghiep|trong trot|chan nuoi)\b/, ['biology', 'field_work', 'care']],
+  [/\b(pilot|phi cong|phi hanh)\b/, ['navigation', 'discipline']],
+  [/\b(singer|ca si|actor|dien vien|dancer|musician|nhac si|artist)\b/, ['aesthetics', 'creativity']],
+  [/\b(librarian|thu vien)\b/, ['organization', 'documentation']],
+  [/\b(communication)\b/, ['communication', 'writing']]
+];
+
+function normalizeCareerNameKey(name) {
+  return String(name || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s/]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function inferRequiredSkills(name, category) {
+  void category;
+  const normalized = normalizeCareerNameKey(name);
+  if (!normalized) return [];
+  const result = [];
+  for (const [pattern, skills] of CAREER_SKILL_RULES) {
+    if (pattern.test(normalized)) {
+      for (const skill of skills) {
+        if (!result.includes(skill)) result.push(skill);
+        if (result.length >= 4) return result;
+      }
+    }
+  }
+  return result;
+}
+
 function buildCareerRecords() {
   const records = [];
   const seen = new Set();
@@ -291,9 +363,12 @@ function buildCareerRecords() {
     const sourceSkills = Array.isArray(sourceRecord?.required_skills)
       ? sourceRecord.required_skills.filter(Boolean)
       : null;
-    const resolvedSkills = sourceSkills && sourceSkills.length > 0
-      ? sourceSkills
-      : (CATEGORY_SKILLS[category] || ['communication', 'analysis']);
+    const inferredSkills = inferRequiredSkills(name, category);
+    const resolvedSkills = inferredSkills.length > 0
+      ? inferredSkills
+      : (sourceSkills && sourceSkills.length > 0
+        ? sourceSkills
+        : (CATEGORY_SKILLS[category] || ['communication', 'analysis']));
 
     records.push({
       name,
@@ -323,4 +398,4 @@ function buildCareerRecords() {
   return records;
 }
 
-module.exports = { buildCareerRecords };
+module.exports = { buildCareerRecords, inferRequiredSkills };

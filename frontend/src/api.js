@@ -1,5 +1,6 @@
 import { API_BASE, IS_OFFLINE } from './config';
 import { offlineApi } from './offlineStore';
+import { validateEmail, evaluatePassword } from './authValidation';
 
 function buildUrl(path) {
   const normalizedPath = String(path || '').startsWith('/') ? path : `/${path}`;
@@ -26,8 +27,18 @@ async function request(path, options = {}) {
     };
   }
 
+  const timeoutMs = Number(options.timeoutMs) || 30000;
+  const { timeoutMs: _timeoutMs, ...fetchOptions } = options;
+  let controller = null;
+  let timeoutId = null;
+  if (!fetchOptions.signal && typeof AbortController !== 'undefined') {
+    controller = new AbortController();
+    fetchOptions.signal = controller.signal;
+    timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  }
+
   try {
-    const res = await fetch(buildUrl(path), options);
+    const res = await fetch(buildUrl(path), fetchOptions);
     const text = await res.text();
     let json = null;
 
@@ -49,13 +60,19 @@ async function request(path, options = {}) {
 
     if (json && typeof json === 'object') return json;
     return { success: true, data: null };
-  } catch {
+  } catch (error) {
+    const timedOut = Boolean(controller?.signal?.aborted) || error?.name === 'AbortError';
     return {
       success: false,
       status: 0,
       network_error: true,
-      error: 'Không thể kết nối máy chủ. Vui lòng kiểm tra API hoặc thử lại.'
+      timeout: timedOut,
+      error: timedOut
+        ? 'Máy chủ phản hồi quá lâu. Kiểm tra backend local đang chạy ở cổng 3001 (hoặc backend online đang khởi động) rồi thử lại.'
+        : 'Không thể kết nối máy chủ. Vui lòng kiểm tra API hoặc thử lại.'
     };
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
   }
 }
 
@@ -69,6 +86,17 @@ export const api = {
     });
   },
   async register(body) {
+    const emailValidation = validateEmail(body?.email);
+    if (!body?.email || !emailValidation.valid) {
+      return { success: false, status: 400, error: emailValidation.error || 'Email chưa đúng định dạng' };
+    }
+    const confirmPassword = body?.confirm_password ?? body?.confirmPassword ?? body?.retype_password;
+    if (typeof confirmPassword !== 'undefined' && confirmPassword !== body?.password) {
+      return { success: false, status: 400, error: 'Mật khẩu nhập lại không khớp' };
+    }
+    if (!evaluatePassword(body?.password || '').acceptable) {
+      return { success: false, status: 400, error: 'Mật khẩu chưa đủ mạnh: cần tối thiểu 8 ký tự, gồm chữ thường, chữ hoa, số, ký tự đặc biệt và không chứa khoảng trắng' };
+    }
     if (IS_OFFLINE) return offlineApi.register(body);
     return request('/api/auth/register', {
       method: 'POST',
@@ -97,9 +125,9 @@ export const api = {
     });
   },
   async sendMessage(payload, token) {
-    // Backend-only: chatbot replies must always come from server APIs.
     return request('/api/chat/message', {
       method: 'POST',
+      timeoutMs: 90000,
       headers: {
         'Content-Type': 'application/json',
         ...(token ? { Authorization: `Bearer ${token}` } : {})

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useLanguage } from '../i18n';
 
 function toNullableNumber(value) {
   const raw = String(value ?? '').trim();
@@ -21,6 +22,7 @@ export default function ProfileForm({
   const [hydrated, setHydrated] = useState(false);
   const [hasDraft, setHasDraft] = useState(false);
   const [dirty, setDirty] = useState(false);
+  const { t } = useLanguage();
 
   useEffect(() => {
     if (canSave) return;
@@ -141,33 +143,33 @@ export default function ProfileForm({
   const isFormValid = isValid();
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-3">
+    <form onSubmit={handleSubmit} className="space-y-3" data-i18n-skip>
       <div>
-        <label className="text-xs text-[#5B5B57]" htmlFor="education">Nhóm người dùng</label>
+        <label className="text-xs text-[#5B5B57]" htmlFor="education">{t('profile.group')}</label>
         <select
           id="education"
           value={educationLevel}
           onChange={handleUserTypeChange}
           className="input-elevated mt-1 w-full px-3 py-2 text-sm transition-all focus:ring-2 focus:ring-[var(--c-accent)] focus:outline-none"
         >
-          <option value="">Chọn nhóm người dùng</option>
-          <option value="high_school">Học sinh</option>
-          <option value="university">Sinh viên</option>
-          <option value="professional">Đi làm / Chuyển nghề</option>
+          <option value="">{t('profile.selectGroup')}</option>
+          <option value="high_school">{t('profile.highSchool')}</option>
+          <option value="university">{t('profile.university')}</option>
+          <option value="professional">{t('profile.professional')}</option>
         </select>
       </div>
 
       {(educationLevel === 'high_school' || educationLevel === 'university') && (
         <div>
           <label className="text-xs text-[#5B5B57]" htmlFor="grade">
-            {educationLevel === 'high_school' ? 'Lớp hiện tại' : 'Sinh viên năm mấy'}
+            {educationLevel === 'high_school' ? t('profile.currentGrade') : t('profile.universityYear')}
           </label>
           <input
             id="grade"
             value={currentGrade}
             onChange={markDirty(setCurrentGrade)}
             className="input-elevated mt-1 w-full px-3 py-2 text-sm transition-all focus:ring-2 focus:ring-[var(--c-accent)] focus:outline-none"
-            placeholder={educationLevel === 'high_school' ? 'Nhập lớp hiện tại' : 'Nhập năm học'}
+            placeholder={educationLevel === 'high_school' ? t('profile.gradePlaceholder') : t('profile.yearPlaceholder')}
           />
         </div>
       )}
@@ -175,17 +177,17 @@ export default function ProfileForm({
       {educationLevel === 'professional' && (
         <>
           <div>
-            <label className="text-xs text-[#5B5B57]" htmlFor="work">Năm kinh nghiệm</label>
+            <label className="text-xs text-[#5B5B57]" htmlFor="work">{t('profile.workYears')}</label>
             <input
               id="work"
               value={workYears}
               onChange={markDirty(setWorkYears)}
               className="input-elevated mt-1 w-full px-3 py-2 text-sm transition-all focus:ring-2 focus:ring-[var(--c-accent)] focus:outline-none"
-              placeholder="Nhập số năm"
+              placeholder={t('profile.workYearsPlaceholder')}
             />
           </div>
           <div>
-            <label className="text-xs text-[#5B5B57]" htmlFor="style">Phong cách làm việc</label>
+            <label className="text-xs text-[#5B5B57]" htmlFor="style">{t('profile.workStyle')}</label>
             <select
               id="style"
               value={workStyle}
@@ -205,13 +207,13 @@ export default function ProfileForm({
         type="submit"
         disabled={!canSave || !isFormValid}
       >
-        {canSave ? (educationLevel ? "Lưu hồ sơ" : "Xóa hồ sơ & Chat") : "Đăng nhập để lưu hồ sơ"}
+        {canSave ? (educationLevel ? t('profile.save') : t('profile.clear')) : t('profile.loginToSave')}
       </button>
       {!canSave && (
-        <div className="text-xs text-[#5B5B57]">Vui lòng đăng nhập trước khi lưu hồ sơ để bắt đầu chat.</div>
+        <div className="text-xs text-[#5B5B57]">{t('profile.loginBeforeSave')}</div>
       )}
       {dirty && isFormValid && (
-        <div className="text-xs text-[#D64545] whitespace-nowrap">Hãy lưu hồ sơ để áp dụng thay đổi</div>
+        <div className="text-xs text-[#D64545] whitespace-nowrap">{t('profile.unsaved')}</div>
       )}
     </form>
   );

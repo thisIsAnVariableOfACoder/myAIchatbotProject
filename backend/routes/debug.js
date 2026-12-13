@@ -1,62 +1,40 @@
 const express = require('express');
 const router = express.Router();
 const {
-    resolveSqliteCloudConnectionString,
-    sanitizeConnectionString
+    resolveMongoConnectionString,
+    sanitizeConnectionString,
+    getDatabaseName,
+    getDb,
+    escapeRegExp
 } = require('../services/dbAdapter');
 
-// ... existing imports ...
-
-// New debug endpoint
-router.get('/db-info', (req, res) => {
+router.get('/db-info', async (req, res) => {
     try {
-        const connectionString = resolveSqliteCloudConnectionString();
+        const connectionString = resolveMongoConnectionString();
         const safeConnection = sanitizeConnectionString(connectionString);
 
-        if (!global.db) {
-            return res.status(500).json({
-                status: 'error',
-                provider: 'sqlitecloud',
-                connection: safeConnection,
-                error: 'Database is not initialized'
-            });
-        }
+        const db = await getDb();
+        const jobCount = await db.collection('jobs').countDocuments();
+        const stemExample = await db.collection('jobs').findOne({
+            title: { $regex: new RegExp(escapeRegExp('Toán STEM'), 'i') }
+        });
 
-        global.db.get('SELECT COUNT(*) as count FROM jobs', (err, row) => {
-            if (err) {
-                return res.status(500).json({
-                    status: 'error',
-                    provider: 'sqlitecloud',
-                    connection: safeConnection,
-                    error: err.message
-                });
-            }
-
-            global.db.get('SELECT * FROM jobs WHERE title LIKE "%Toán STEM%"', (err2, STEMRow) => {
-                if (err2) {
-                    return res.status(500).json({
-                        status: 'error',
-                        provider: 'sqlitecloud',
-                        connection: safeConnection,
-                        error: err2.message
-                    });
-                }
-
-                res.json({
-                    status: 'ok',
-                    provider: 'sqlitecloud',
-                    connection: safeConnection,
-                    jobCount: row?.count,
-                    hasSTEM: !!STEMRow,
-                    stemExample: STEMRow,
-                    cwd: process.cwd()
-                });
-            });
+        res.json({
+            status: 'ok',
+            provider: 'mongodb',
+            database: getDatabaseName(connectionString),
+            connection: safeConnection,
+            jobCount,
+            hasSTEM: !!stemExample,
+            stemExample: stemExample
+                ? { title: stemExample.title, category: stemExample.category }
+                : null,
+            cwd: process.cwd()
         });
     } catch (error) {
         return res.status(500).json({
             status: 'error',
-            provider: 'sqlitecloud',
+            provider: 'mongodb',
             error: error.message
         });
     }
