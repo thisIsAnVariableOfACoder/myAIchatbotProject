@@ -9,8 +9,22 @@ const MAX_CHARS = 5000;
 const SENTINEL = '@@@CGCBATCH@@@';
 const SENTINEL_SPLIT = /@@@\s*CGCBATCH\s*@@@/i;
 const GROUP_MAX_ITEMS = 20;
-const GROUP_MAX_CHARS = 700;
+const GROUP_MAX_CHARS = 1800;
 const PER_ITEM_CONCURRENCY = 6;
+const CACHE_MAX_ENTRIES = 10000;
+
+function cacheSet(key, value) {
+  if (cache.size > CACHE_MAX_ENTRIES) {
+    // Evict the oldest ~20% instead of flushing everything (Map keeps insertion order).
+    let evicted = 0;
+    for (const oldestKey of cache.keys()) {
+      cache.delete(oldestKey);
+      evicted += 1;
+      if (evicted >= 2000) break;
+    }
+  }
+  cache.set(key, value);
+}
 
 function hasVietnamese(text) {
   return /[àáảãạăâèéẻẽẹêìíỉĩịòóỏõọôơùúủũụưừứửữựỳýỷỹỵđ]/i.test(String(text || ''));
@@ -91,7 +105,7 @@ async function translateViaLLM(texts, source, target) {
       { role: 'system', content: system },
       { role: 'user', content: user }
     ]
-  }, 25000);
+  }, 15000);
   if (statusCode !== 200) return null;
   const content = json?.choices?.[0]?.message?.content;
   if (typeof content !== 'string') return null;
@@ -124,7 +138,8 @@ async function translateViaGoogle(text, source, target) {
   const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(sl)}&tl=${encodeURIComponent(tl)}&dt=t&q=${encodeURIComponent(text)}`;
   const { statusCode, json: data } = await httpsGetJsonWithStatus(url, 6000);
   if (statusCode === 429) {
-    googleCooldownUntil = Date.now() + 60000;
+    // Short cooldown: a 60s block forced every request onto slower fallbacks.
+    googleCooldownUntil = Date.now() + 15000;
     return null;
   }
   if (!Array.isArray(data) || !Array.isArray(data[0])) return null;
@@ -137,8 +152,7 @@ async function translateOneViaProviders(text, source, target, detected) {
   if (!translated) translated = await translateViaMyMemory(text, source, target);
   if (!translated) return null;
   const key = `${detected}|${target}|${text}`;
-  if (cache.size > 10000) cache.clear();
-  cache.set(key, translated);
+  cacheSet(key, translated);
   return translated;
 }
 
@@ -174,8 +188,7 @@ async function translateGroupViaSentinel(group, source, target) {
   return parts.map((part, index) => {
     const cleaned = stripAddedNumbering(group[index].text, part.trim());
     const key = `${group[index].detected}|${target}|${group[index].text}`;
-    if (cache.size > 10000) cache.clear();
-    cache.set(key, cleaned);
+    cacheSet(key, cleaned);
     return cleaned;
   });
 }
@@ -263,8 +276,7 @@ router.post('/', async (req, res) => {
                 const cleaned = llmResult[itemIndex];
                 translations[item.index] = cleaned;
                 const key = `${item.detected}|${target}|${item.text}`;
-                if (cache.size > 10000) cache.clear();
-                cache.set(key, cleaned);
+                cacheSet(key, cleaned);
               });
             } else {
               stillUnresolved.push(...chunk);

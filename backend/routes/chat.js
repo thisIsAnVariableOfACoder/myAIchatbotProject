@@ -53,13 +53,44 @@ function looksLikeUserQuestionToBot(message) {
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
     .replace(/[^a-z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   if (/^(cho toi hoi|cho minh hoi|toi muon hoi|minh muon hoi|toi co the hoi)\b/.test(n)) return true;
-  if (/\b(lam sao|tai sao|the nao|bao nhieu|o dau|khi nao|nghe nao|nganh nao|co phai khong|duoc khong)\b/.test(n)) return true;
+  if (/\b(lam sao|tai sao|the nao|bao nhieu|bang bao nhieu|o dau|khi nao|nghe nao|nganh nao|co phai khong|duoc khong|hoc gi|lam gi|can gi|ky nang gi|nghe gi|nganh gi|mon gi|dieu gi|ra sao|bao lau|nhu the nao|vi sao|cach nao)\b/.test(n)) return true;
   if (/^(ban|may) (co the|la ai|ten|bao nhieu|co phai)\b/.test(n)) return true;
+  // English / Spanish / French / German / Portuguese question starts (normalized, no diacritics).
+  // Anchored at message start; Vietnamese normalized text colliding with these is negligible
+  // because the two-word EN forms (can you, do i, …) cannot occur in Vietnamese statements.
+  if (/^(what|how|why|when|where|which|who|can you|could you|do i|should i|is there|are there|am i)\b/.test(n)) return true;
+  if (/^(como|que|cual|cuan|cuando|donde|comment|pourquoi|quel|quelle|quels|quelles|quand|ou|wie|warum|wann|wo|was|quando|onde|qual|quais)\b/.test(n)) return true;
   return false;
+}
+
+// Phát biểu dài về bản thân/kinh nghiệm đi kèm câu hỏi thường mang ý "both"
+ // (vừa trả lời vừa hỏi thêm) nên để LLM phân loại thay vì fast-path xác định.
+function looksLikeStrongSelfStatement(message) {
+  const raw = String(message || '');
+  if (raw.trim().length > 160) return true;
+  const n = raw.toLowerCase();
+  return /(tôi (thích|giỏi|đang học|muốn|có kinh nghiệm)|toi (thich|gioi|dang hoc|muon)\b|i (like|love|am studying|have experience|want)|my (name|goal|major)|kinh nghiệm của (tôi|mình))/.test(n);
+}
+
+const BUSY_DEFLECTIONS = {
+  vi: 'Xin lỗi bạn, hệ thống đang bận nên mình chưa trả lời chi tiết câu hỏi này được. Bạn gửi lại câu hỏi sau ít giây giúp mình nhé.',
+  en: 'Sorry, the system is busy right now and I could not answer that in detail yet. Please resend your question in a few seconds.',
+  es: 'Perdón, el sistema está ocupado y aún no puedo responder eso en detalle. Por favor envía tu pregunta de nuevo en unos segundos.',
+  fr: 'Désolé, le système est occupé et je ne peux pas encore répondre en détail. Veuillez renvoyer votre question dans quelques secondes.',
+  de: 'Tut mir leid, das System ist gerade beschäftigt und ich kann darauf noch nicht im Detail antworten. Bitte sende deine Frage in ein paar Sekunden erneut.',
+  pt: 'Desculpe, o sistema está ocupado e ainda não consigo responder isso em detalhes. Envie sua pergunta de novo em alguns segundos.',
+  it: 'Scusa, il sistema è occupato e non posso ancora rispondere nel dettaglio. Reiniva la tua domanda tra qualche secondo.',
+  id: 'Maaf, sistem sedang sibuk dan saya belum bisa menjawab secara detail. Kirim lagi pertanyaanmu dalam beberapa detik.',
+  nl: 'Sorry, het systeem is druk en ik kan daar nog niet in detail op antwoorden. Stuur je vraag over een paar seconden opnieuw.'
+};
+
+function busyDeflectionFor(language) {
+  return BUSY_DEFLECTIONS[language?.code] || BUSY_DEFLECTIONS.en;
 }
 
 function safeParse(value, fallback) {
@@ -199,6 +230,7 @@ function isInterviewStyleQuestion(text) {
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
     .replace(/[^a-z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -490,15 +522,29 @@ router.post('/message', requireAuth, async (req, res) => {
       a: a?.answer || ''
     }));
 
-    const turnIntent = await llmScorer.classifyUserTurnIntent({
-      pendingQuestion: state.lastQuestionText || '',
-      history: historyForClassifier,
-      currentMessage: message
-    });
+    // Fast-path xác định trước: câu hỏi rõ ràng (hoặc phát biểu rõ ràng) không cần
+    // gọi LLM phân loại — tiết kiệm token Groq và tránh việc LLM xếp sai khiến
+    // câu hỏi của user bị bỏ qua. Chỉ các trường hợp mơ hồ (câu hỏi kèm phát biểu
+    // dài về bản thân) mới cần LLM để phân biệt question vs both.
+    const deterministicQuestion = looksLikeUserQuestionToBot(message);
+    const strongSelfStatement = looksLikeStrongSelfStatement(message);
+    let turnIntent;
+    if (deterministicQuestion && !strongSelfStatement) {
+      turnIntent = { intent: 'question', confidence: 0.9, reason: 'deterministic_question_fastpath' };
+    } else if (!deterministicQuestion) {
+      turnIntent = { intent: 'answer', confidence: 0.9, reason: 'deterministic_answer_fastpath' };
+    } else {
+      turnIntent = await llmScorer.classifyUserTurnIntent({
+        pendingQuestion: state.lastQuestionText || '',
+        history: historyForClassifier,
+        currentMessage: message
+      });
+    }
 
     let resolvedIntent = turnIntent?.intent || (isPotentialQuestionText(message) ? 'question' : 'answer');
-// Hiệu chỉnh xác định: câu phát biểu về bản thân không có dấu hiệu hỏi AI thì không thể là "question".
-if (resolvedIntent === 'question' && !looksLikeUserQuestionToBot(message)) {
+// Hiệu chỉnh xác định: câu phát biểu về bản thân không có dấu hiệu hỏi AI thì không
+// bị xếp thành "question" — trừ khi LLM kết luận độ tin cậy cao (>= 0.8).
+if (resolvedIntent === 'question' && !looksLikeUserQuestionToBot(message) && Number(turnIntent?.confidence || 0) < 0.8) {
   resolvedIntent = 'answer';
 }
     const userAskedQuestion = resolvedIntent === 'question' || resolvedIntent === 'both';
@@ -701,6 +747,22 @@ if (resolvedIntent === 'question' && !looksLikeUserQuestionToBot(message)) {
             }
           }
         }
+      }
+
+      if (!botReply && userAskedQuestion) {
+        // Người dùng đang hỏi AI nhưng mọi đường LLM đều thất bại (kể cả sau retry):
+        // trả lời lịch sự rằng hệ thống bận và gợi ý gửi lại, kèm nhắc câu hỏi phỏng
+        // vấn đang chờ (nếu còn) — thay vì giả vờ không nghe thấy và hỏi câu khác.
+        botReply = busyDeflectionFor(userLanguage);
+        if (hasPendingQuestion && state.lastQuestionText && !userAnsweredPending) {
+          botReply = `${botReply}\n\n${reminderPrefix(userLanguage)}${state.lastQuestionText}`;
+          nextNode = state.lastQuestionId || 'ai_chat';
+          suggestedQuestions = mergeSuggestionLists(state.lastQuestionOptions, [], state.lastQuestionText);
+        } else {
+          nextNode = 'ai_answer';
+          suggestedQuestions = [];
+        }
+        suggestionMode = 'question';
       }
 
       if (!botReply) {

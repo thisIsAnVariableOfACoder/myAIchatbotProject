@@ -9,6 +9,19 @@ function resolveReplyLanguage(explicitLanguage, textsNewestFirst) {
   return detectLanguageFromTexts(textsNewestFirst);
 }
 
+// History sent to the LLM is capped (last 8 turns, each side truncated) so long
+// conversations do not blow the per-minute token budget of the Groq free tier.
+function buildHistoryMessages(history) {
+  const truncate = (value) => {
+    const text = String(value || '');
+    return text.length > 400 ? `${text.slice(0, 400)}…` : text;
+  };
+  return (Array.isArray(history) ? history.slice(-8) : []).map((h) => ([
+    { role: 'assistant', content: JSON.stringify({ bot_reply: truncate(h?.q), suggested_questions: [] }) },
+    { role: 'user', content: truncate(h?.a) }
+  ])).flat();
+}
+
 // ============================================================================
 // VALIDATION LAYER - Prevent inappropriate questions for each user type
 // ============================================================================
@@ -206,16 +219,7 @@ async function generateCareerConsultationReply({ history, currentMessage, userTy
       .join('\n');
   }
   
-  const historyMessages = (history || []).map(h => ([
-    {
-      role: 'assistant',
-      content: JSON.stringify({ bot_reply: h.q, suggested_questions: [] })
-    },
-    {
-      role: 'user',
-      content: h.a
-    }
-  ])).flat();
+  const historyMessages = buildHistoryMessages(history);
   
   const historyTextsNewestFirst = [...(history || [])].reverse().map((h) => h?.a || '');
   const replyLanguage = resolveReplyLanguage(language, [currentMessage || '', ...historyTextsNewestFirst]);
@@ -231,7 +235,7 @@ async function generateCareerConsultationReply({ history, currentMessage, userTy
     messages: messages,
     temperature: 0.7,
     top_p: 0.9,
-    max_tokens: 1536,
+    max_tokens: 1024,
     stream: false
   };
   
@@ -871,6 +875,7 @@ function normalizeCareerKey(value) {
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
     .replace(/[^a-z0-9\s/]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -904,6 +909,7 @@ function normalizeEvidenceText(value) {
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
     .replace(/[^a-z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -1287,10 +1293,7 @@ async function generateAgentChatReply({ history, currentMessage, language }) {
   }
 
   // Ensure we don't have consecutive user messages
-  const historyMessages = (history || []).map(h => ([
-    { role: 'assistant', content: JSON.stringify({ bot_reply: h.q, suggested_questions: [] }) },
-    { role: 'user', content: h.a }
-  ])).flat();
+  const historyMessages = buildHistoryMessages(history);
 
   const historyTextsNewestFirst = [...(history || [])].reverse().map((h) => h?.a || '');
   const replyLanguage = resolveReplyLanguage(language, [currentMessage || '', ...historyTextsNewestFirst]);
@@ -1306,7 +1309,7 @@ async function generateAgentChatReply({ history, currentMessage, language }) {
     messages: messages,
     temperature: 0.7,
     top_p: 0.9,
-    max_tokens: 1024,
+    max_tokens: 768,
     stream: false
   };
 
@@ -1328,8 +1331,8 @@ async function generateAgentChatReply({ history, currentMessage, language }) {
 }
 
 
-function postJson(url, payload, timeoutMs) {
-  return new Promise((resolve, reject) => {
+function postJsonOnce(url, payload, timeoutMs) {
+  return new Promise((resolve) => {
     const data = JSON.stringify(payload);
     const req = https.request(url, {
       method: 'POST',
@@ -1345,31 +1348,64 @@ function postJson(url, payload, timeoutMs) {
       });
       res.on('end', () => {
         const raw = Buffer.concat(chunks).toString('utf8');
-        try {
-          if (res.statusCode !== 200) {
-            console.error(`[LLM Error] Status: ${res.statusCode}, Body: ${raw}`);
-            return resolve(null);
-          }
-          const parsed = JSON.parse(raw);
-          resolve(parsed);
-        } catch (err) {
-          console.error(`[LLM Parse Error] Body: ${raw}`);
-          resolve(null);
-        }
+        resolve({ status: res.statusCode || 0, headers: res.headers || {}, raw });
       });
     });
     req.on('error', (e) => {
       console.error(`[LLM Request Error]: ${e.message}`);
-      resolve(null);
+      resolve({ status: 0, headers: {}, raw: '', error: e });
     });
     req.setTimeout(timeoutMs, () => {
       console.error(`[LLM Timeout] after ${timeoutMs}ms`);
       req.destroy();
-      resolve(null);
+      resolve({ status: 0, headers: {}, raw: '', timedOut: true });
     });
     req.write(data);
     req.end();
   });
+}
+
+const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Groq free tier enforces a tokens-per-minute cap; a single 429 previously made
+// every generation path return null and the chat fell back to generic questions.
+// Retry 429s honoring the server-provided wait ("Please try again in X.Xs" /
+// Retry-After header), and 5xx/network errors once, before giving up.
+async function postJson(url, payload, timeoutMs) {
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const result = await postJsonOnce(url, payload, timeoutMs);
+    if (result.status === 200) {
+      try {
+        return JSON.parse(result.raw);
+      } catch (err) {
+        console.error(`[LLM Parse Error] Body: ${result.raw}`);
+        return null;
+      }
+    }
+
+    const isRateLimited = result.status === 429;
+    const isRetryable = isRateLimited || result.status >= 500;
+    if (!isRetryable || attempt === maxAttempts) {
+      if (result.status) {
+        console.error(`[LLM Error] Status: ${result.status}, Body: ${result.raw}`);
+      }
+      return null;
+    }
+
+    let waitMs = 1000 * attempt + Math.floor(Math.random() * 400);
+    if (isRateLimited) {
+      const retryAfterHeader = Number(result.headers?.['retry-after'] || 0);
+      const retryAfterBody = Number((String(result.raw).match(/try again in\s+([\d.]+)s/i) || [])[1] || 0);
+      const serverWaitSec = retryAfterHeader || retryAfterBody;
+      waitMs = serverWaitSec > 0
+        ? Math.min(10000, Math.max(500, Math.ceil(serverWaitSec * 1000)))
+        : 2000 * attempt;
+    }
+    console.warn(`[LLM] attempt ${attempt}/${maxAttempts} failed (status ${result.status}); retrying in ${waitMs}ms...`);
+    await sleepMs(waitMs);
+  }
+  return null;
 }
 
 function safeParseChatReply(content) {

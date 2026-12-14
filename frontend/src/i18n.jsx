@@ -116,6 +116,7 @@ const translations = {
     'chat.loadHistoryFailed': 'Không thể tải lịch sử',
     'chat.configApi': 'Không kết nối được máy chủ. Vui lòng cấu hình API backend.',
     'chat.hello': 'Xin chào {name}!',
+    'chat.helloGuest': 'Xin chào bạn!',
     'chat.needLoginSave': 'Bạn cần đăng nhập để lưu hồ sơ.',
     'chat.saveFailed': 'Không thể lưu hồ sơ.',
     'chatWindow.hint': 'Bạn có thể nhập "hello" hoặc bất kỳ tin nhắn nào để bắt đầu. Mình sẽ chủ động hỏi các câu ngắn gọn để tư vấn nghề nghiệp phù hợp nhất với bạn.',
@@ -264,6 +265,7 @@ const translations = {
     'chat.loadHistoryFailed': 'Could not load history',
     'chat.configApi': 'Cannot connect to the server. Please configure the backend API.',
     'chat.hello': 'Hello {name}!',
+    'chat.helloGuest': 'Hello there!',
     'chat.needLoginSave': 'You need to log in to save your profile.',
     'chat.saveFailed': 'Could not save profile.',
     'chatWindow.hint': 'You can type "hello" or any message to start. I will proactively ask short questions to advise the best-fit careers for you.',
@@ -412,6 +414,7 @@ const translations = {
     'chat.loadHistoryFailed': '履歴を読み込めませんでした',
     'chat.configApi': 'サーバーに接続できません。バックエンドAPIを設定してください。',
     'chat.hello': 'こんにちは {name} さん！',
+    'chat.helloGuest': 'こんにちは！',
     'chat.needLoginSave': 'プロフィールの保存にはログインが必要です。',
     'chat.saveFailed': 'プロフィールを保存できませんでした。',
     'chatWindow.hint': '「hello」または任意のメッセージを入力して開始できます。あなたに合う職業を提案するため、短い質問をします。',
@@ -560,6 +563,7 @@ const translations = {
     'chat.loadHistoryFailed': '기록을 불러오지 못했습니다',
     'chat.configApi': '서버에 연결할 수 없습니다. 백엔드 API를 설정하세요.',
     'chat.hello': '안녕하세요 {name}님!',
+    'chat.helloGuest': '안녕하세요!',
     'chat.needLoginSave': '프로필을 저장하려면 로그인해야 합니다.',
     'chat.saveFailed': '프로필을 저장하지 못했습니다.',
     'chatWindow.hint': '"hello" 또는 아무 메시지나 입력해 시작하세요. 당신에게 맞는 직업을 제안하기 위해 짧은 질문을 드립니다.',
@@ -708,6 +712,7 @@ const translations = {
     'chat.loadHistoryFailed': '无法加载历史',
     'chat.configApi': '无法连接到服务器。请配置后端 API。',
     'chat.hello': '您好，{name}！',
+    'chat.helloGuest': '您好！',
     'chat.needLoginSave': '您需要登录才能保存资料。',
     'chat.saveFailed': '无法保存资料。',
     'chatWindow.hint': '您可以输入 "hello" 或任意消息开始。我会主动提出简短问题，为您推荐最合适的职业。',
@@ -954,21 +959,31 @@ export function DomTranslator() {
       }
 
       const unique = Array.from(jobs.keys());
-      for (let i = 0; i < unique.length; i += 40) {
-        if (cancelled) return;
-        const batch = unique.slice(i, i + 40);
-        let translatedList;
-        try {
-          translatedList = await translateBatch(batch, { source: 'auto', target: locale });
-        } catch {
-          translatedList = batch;
+      const batches = [];
+      for (let i = 0; i < unique.length; i += 40) batches.push(unique.slice(i, i + 40));
+      // Run up to 3 batches concurrently instead of strictly sequential awaits:
+      // each batch is independent (results are applied by original text), so
+      // page-wide translation finishes roughly 2-3x sooner with identical output.
+      let batchCursor = 0;
+      async function batchWorker() {
+        while (batchCursor < batches.length) {
+          if (cancelled) return;
+          const batch = batches[batchCursor];
+          batchCursor += 1;
+          let translatedList;
+          try {
+            translatedList = await translateBatch(batch, { source: 'auto', target: locale });
+          } catch {
+            translatedList = batch;
+          }
+          batch.forEach((original, idx) => {
+            const translated = translatedList[idx] || original;
+            (jobs.get(original) || []).forEach((apply) => apply(translated));
+          });
+          selfMutatingUntil = Date.now() + 400;
         }
-        batch.forEach((original, idx) => {
-          const translated = translatedList[idx] || original;
-          (jobs.get(original) || []).forEach((apply) => apply(translated));
-        });
-        selfMutatingUntil = Date.now() + 400;
       }
+      await Promise.all(Array.from({ length: Math.min(3, batches.length) }, () => batchWorker()));
       } finally {
         running = false;
       }

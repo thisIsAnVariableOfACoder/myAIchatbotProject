@@ -32,6 +32,8 @@ An **AI-powered career advisory chatbot** that interviews users conversationally
 
 > **Design motto:** *No evidence, no recommendation.* The matcher never fabricates a score, never promotes a career on name resemblance alone, and never leaks signals across sessions.
 
+> 📐 **Deep dive:** the full-formula companion document [`ALGORITHM.md`](ALGORITHM.md) (~500 lines, Vietnamese with English technical terms) derives every constant, idf/specificity definition, the field-only smoothing blend, the >85 compression slope, negative-evidence penalties, the intent engine, suggestion merging, per-message language detection, the translation pipeline and bench numbers (579 ms → 200 ms). This README is the English overview; `ALGORITHM.md` is the source of truth for exact values.
+
 ---
 
 ## 🧰 Tech Stack
@@ -113,7 +115,8 @@ myAIchatbotProject/
 │       └── translation.js   # dynamic content translation pipeline
 ├── scripts/                 # operational scripts
 ├── banner.svg · icon.svg · favicon.svg
-└── README.MD                # ← you are here
+├── ALGORITHM.md             # ★ full-formula algorithm specification (companion to this README)
+└── README.md                # ← you are here
 ```
 
 ### 🗄️ Data Model (MongoDB `career_advisor`)
@@ -177,7 +180,7 @@ flowchart TD
 | **Skill match**      | Per matched required skill: `4 + 16 × specificity`, specificity = `1 − df/total` over the catalog; plus coverage bonus for matched ratio; whole component capped | ≤ **55** |
 | **Coverage bonus**   | `matched / required × 14`                                            | ≤ 14 |
 | **Name match**       | `38 × matchedIdf / totalNameIdf` — rare tokens (high IDF) count more | ≤ 38 |
-| **Unmatched penalty** | Long name tokens (≥4 chars) the user never mentioned subtract `min(5, idf × 0.25)·√n` | ≥ −5 |
+| **Unmatched penalty** | Subtracted from the name part: `min(5, unmatchedIdf × 0.25)` where `unmatchedIdf = totalNameIdf − matchedIdf`; the whole name part is then clamped to `[−5, 50]` | ≥ −5 |
 | **Full-name bonus**  | Every meaningful name token matched                                  | **+18** |
 | **Description**      | IDF-weighted overlap with user tokens (tokens ≥4 chars or acronyms)  | ≤ 15 |
 | **Category / interest boost** | Category matches an interest topic, or `INTEREST_CATEGORY_BOOST` | +12… |
@@ -210,11 +213,12 @@ When the user negates a topic (“*tôi chán ngành phần mềm rồi*”), th
 
 | Penalty piece            | Amount |
 | ------------------------ | ------ |
-| Required skill ∈ negative skills (specificity-weighted) | `-(2 + 8 × spec)` each |
-| Interest weight (≤ 12)   | full subtraction |
-| Category interest boost  | −12 |
-| Tag boost / keyword boost| −10 / −8 |
-| Negative name-token hit (long tokens) | −4 each, ≤ −16 |
+| Required skill ∈ negative skills | −12 each (flat) |
+| Skill weight for a negated skill (`SKILL_WEIGHTS[negSkill][career]`) | full subtraction |
+| Interest weight (`INTEREST_WEIGHTS[negInterest][career]`) | full subtraction |
+| Category interest boost matches a negated interest | −12 (plus −5 when the category key itself equals the negated interest) |
+| Tag boost / keyword boost on negative text | −10 per matched tag key / −8 |
+| Negative name-token hit (tokens ≥ 4 chars) | −9 each (no sub-cap; only the total above) |
 
 Result: saying you are bored with software actively **evicts** software careers from the top instead of merely ignoring them.
 

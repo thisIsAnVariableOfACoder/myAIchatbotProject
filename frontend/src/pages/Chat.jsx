@@ -103,8 +103,43 @@ export default function Chat() {
   const displayName = useMemo(() => {
     if (user?.username) return String(user.username).trim();
     if (user?.email) return user.email.split('@')[0];
-    return 'bạn';
+    return '';
   }, [user]);
+
+  // Dòng mở đầu duy nhất của chatbot phải luôn theo ngôn ngữ UI đang chọn:
+  // có tên người dùng thì chèn tên, chưa đăng nhập thì dùng câu chào khách theo locale.
+  const greetingText = useMemo(
+    () => (displayName ? t('chat.hello', { name: displayName }) : t('chat.helloGuest')),
+    [displayName, t]
+  );
+
+  // Greeting là message lưu tĩnh trong state nên đổi ngôn ngữ UI phải cập nhật lại text.
+  useEffect(() => {
+    setMessages((prev) => {
+      if (!prev.some((m) => m.kind === 'greeting')) return prev;
+      return prev.map((m) => (m.kind === 'greeting' && m.text !== greetingText ? { ...m, text: greetingText } : m));
+    });
+  }, [greetingText]);
+
+  // Logout (hoặc phiên hết hạn): xóa cửa sổ chat và danh sách lịch sử đang hiển thị
+  // trên giao diện. Dữ liệu trên máy chủ KHÔNG bị xóa — đăng nhập lại sẽ tải lại lịch sử.
+  useEffect(() => {
+    if (isLoggedIn || IS_OFFLINE) return;
+    setMessages([]);
+    setRecommendations([]);
+    setHistory([]);
+    setConversationId(null);
+    setCurrentNode(null);
+    setSuggestedQuestions([]);
+    setSuggestionType('question');
+    setCompleted(false);
+    setApiError('');
+    setHistoryError('');
+    setEditingId(null);
+    setMenuId(null);
+    setHelloSent(false);
+    setLoading(false);
+  }, [isLoggedIn]);
 
   const profileComplete = useMemo(() => isProfileComplete(profileInitial), [profileInitial]);
 
@@ -422,7 +457,7 @@ export default function Chat() {
 
   function startNewChat() {
     setMessages([
-      { id: `${Date.now()}-b`, sender: 'bot', text: t('chat.hello', { name: displayName }) }
+      { id: `${Date.now()}-b`, sender: 'bot', kind: 'greeting', text: greetingText }
     ]);
     setRecommendations([]);
     setCurrentNode(null);

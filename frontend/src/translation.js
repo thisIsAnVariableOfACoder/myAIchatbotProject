@@ -2,9 +2,9 @@ import { API_BASE, IS_OFFLINE } from './config';
 
 const STORAGE_KEY = 'cgc-translations-v1';
 const MAX_CACHE_ENTRIES = 2000;
-const FLUSH_DELAY_MS = 60;
-const CHUNK_MAX_ITEMS = 20;
-const CHUNK_MAX_CHARS = 700;
+const FLUSH_DELAY_MS = 30;
+const CHUNK_MAX_ITEMS = 30;
+const CHUNK_MAX_CHARS = 1500;
 const FALLBACK_CONCURRENCY = 6;
 
 const memoryCache = new Map();
